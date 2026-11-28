@@ -39,6 +39,34 @@ type Site struct {
 	Status string    `json:"status"`
 }
 
+// List returns the caller's active sites in a tenant-scoped transaction.
+func (s Service) List(ctx context.Context, tenantID, actor uuid.UUID) ([]Site, error) {
+	var sites []Site
+	err := db.WithUserTenantTx(ctx, s.Pool, actor, tenantID, func(tx pgx.Tx) error {
+		var role tenant.Role
+		if err := tx.QueryRow(ctx, `SELECT role FROM memberships WHERE tenant_id=$1 AND user_id=$2`, tenantID, actor).Scan(&role); err != nil || !tenant.Can(role, tenant.ViewSites, tenant.Resource{TenantID: tenantID.String()}) {
+			return tenant.ErrForbidden
+		}
+		rows, err := tx.Query(ctx, `SELECT id,name,status FROM public.sites WHERE tenant_id=$1 AND deleted_at IS NULL ORDER BY created_at DESC,id`, tenantID)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var item Site
+			if err := rows.Scan(&item.ID, &item.Name, &item.Status); err != nil {
+				return err
+			}
+			sites = append(sites, item)
+		}
+		return rows.Err()
+	})
+	if sites == nil {
+		sites = []Site{}
+	}
+	return sites, err
+}
+
 // Create creates a pending site after RBAC and plan quota checks.
 func (s Service) Create(ctx context.Context, tenantID, actor uuid.UUID, name string) (Site, error) {
 	name = strings.TrimSpace(name)

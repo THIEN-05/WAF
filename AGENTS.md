@@ -39,3 +39,44 @@ pkg/wafcore/ # DSL, snapshot schema, log schema, sign/verify edge/cmd/edge, edge
 
 ## Lệnh chuẩn (Makefile)
 `make up` (docker compose dev), `make down`, `make test`, `make lint`, `make bench`, `make gen` (sqlc, oapi-codegen), `make migrate`.
+## Quy tắc bổ sung (rút từ thực tế P0–P9c)
+
+### Git và nhánh
+- Mỗi phase một nhánh `phase-<id>`; commit dùng nhãn đúng "phase-<id>: <nội dung>". Cấm nhãn kiểu p8-1, p9a-1. TODO dùng mã đúng phase (TODO-P9C-n, không TODO-P10-n cho việc của P9c).
+- `git add <đường dẫn cụ thể>`, KHÔNG dùng `git add -A`. Trước commit chạy `git status --short` và xác nhận không có tệp rác (`*.tar.gz`, `perf-results.json`, binary, dump).
+- Không push, không merge, không tạo nhánh khi prompt chưa yêu cầu. Thay đổi thuộc phase nào nằm trong commit của phase đó; không gộp các nhóm thay đổi vào một commit.
+- Số migration (goose) không trùng giữa các nhánh: kiểm tra `ls controlplane/migrations` trên main trước khi đặt số; không sửa migration đã chạy, chỉ thêm migration mới.
+- Mã sinh ra (sqlc, oapi-codegen) PHẢI được commit CÙNG commit với migration/query/OpenAPI nguồn; `make check-generated` phải sạch.
+
+### Bằng chứng và báo cáo
+- Máy dev của Codex (Windows) không chạy được: -race, Postgres/Redis/NATS/ClickHouse, Docker, Bash, govulncheck, make. Vì vậy mọi test phụ thuộc dịch vụ thật phải được viết sẵn (build tag integration), nhưng KẾT QUẢ chạy thật do người dùng cung cấp từ WSL/CI. Báo cáo phải nói rõ: "chưa xác minh, lệnh chạy lại là ...". Cấm tuyên bố "CI xanh" khi chưa có kết quả GitHub Actions thật cho đúng commit.
+- Kiểm tra tĩnh và unit test KHÔNG thay thế test tích hợp thật: các lỗi từng chỉ lộ trên dịch vụ thật gồm mapping enum CP↔wafcore làm site bị loại khỏi snapshot, câu SQL không kiểu ($3 trong jsonb_build_object), trigger audit sinh dòng mới khi cleanup, quyền bảng mới mở cho waf_api, timeout thư viện Redis không áp context.
+
+### Test tích hợp (bắt buộc cho mọi phase đụng dịch vụ ngoài)
+- `CP_INTEGRATION_REQUIRED=1` biến mọi SKIP do thiếu dịch vụ thành LỖI; CI luôn bật.
+- Mỗi test tự tạo dữ liệu của nó (hostname/email/tên ngẫu nhiên qua MỘT helper dùng chung bảo đảm hợp lệ: nhãn DNS 1-63 ký tự, tổng <= 253) và tự dọn bằng t.Cleanup; không phụ thuộc dữ liệu lượt trước, test khác hay phần thân test cha; `-run` lọc một subtest phải PASS độc lập.
+- Cleanup chạy bằng pool quản trị trong MỘT transaction, thứ tự xóa theo khóa ngoại, xóa audit_logs SAU CÙNG (trigger audit sinh dòng mới khi xóa token/mã), gom mọi lỗi và báo bằng t.Errorf kèm câu SQL; có test tự khám phá (information_schema) bắt bảng mới chưa được dọn.
+- Chạy `-race -count=20` HAI LẦN LIÊN TIẾP trên cùng DB không dọn: cả hai phải xanh và dữ liệu dư ở mọi bảng = 0.
+- Chứng chỉ mTLS trong test: NotBefore lùi vài phút, NotAfter đủ rộng; chứng chỉ "hết hạn" tạo tường minh đã hết hạn.
+- Cổng độ trễ trong CI chỉ dùng điều xác định (0 request sạch bị chặn, 100% payload bị bắt, 0 fuse trip); p99 tuyệt đối chỉ là cảnh báo.
+
+### Phân quyền Postgres (kiểm tra sau MỌI migration)
+- Mô hình: waf_api (NOBYPASSRLS, không đăng nhập; login tạm cho test) cho API công khai; waf_worker (BYPASSRLS) cho job nền và dịch vụ nội bộ; bảng toàn cục chỉ waf_worker truy cập.
+- Bảng có tenant_id: RLS ENABLE + FORCE, policy USING + WITH CHECK. Bảng không RLS: nằm trong allowlist tường minh trong test kèm lý do (plans: api_sel=t, api_upd=f; còn lại api_sel=f, api_upd=f). KHÔNG nới allowlist để qua test; sửa quyền.
+- Cột có tên chứa hash|token|secret|serial|key: waf_api không SELECT được, trừ allowlist tường minh có lý do (certificates.secret_ref phải REVOKE).
+- Hàm SECURITY DEFINER: owner waf_worker, search_path cố định (pg_catalog, public), public không EXECUTE, mọi tham số định danh (user/tenant/actor) phải BẰNG current_setting(app.user_id/app.tenant_id), trừ hàm tra cứu theo băm token. Hàm mới phải nằm trong allowlist của test.
+- Giới hạn đã chấp nhận: biến phiên chống lỗi logic (IDOR, quên WHERE), KHÔNG chống kẻ chạy SQL tùy ý bằng waf_api. Vì vậy cấm SQL động (guard bằng AST) và chỉ dùng truy vấn tham số hóa.
+- Endpoint nhận dữ liệu từ bên ngoài (edge, webhook) nên chạy bằng role hẹp, không BYPASSRLS, nếu khả thi; nếu chưa thì ghi rủi ro trong DECISIONS.md.
+- ClickHouse không có RLS: mọi truy vấn đi qua MỘT hàm trung tâm lọc tenant_id VÀ site_id bằng tham số hóa; test quét mã cấm truy vấn ngoài hàm đó.
+
+### Bí mật
+- Khóa ký snapshot, khóa CA nội bộ, khóa HMAC challenge, thông tin xác thực origin/SIEM/Slack: chỉ qua SecretStore; không vào log, snapshot dạng rõ, DB dạng rõ, tệp commit, biến môi trường rõ. Test quét log/DB/snapshot tìm giá trị bí mật mẫu. Tệp khóa dev mode 0600, ngoài repo.
+- Khi tính năng của gói thiếu cấu hình: HẠ CẤP có kiểm soát (giữ site, tắt tính năng, cảnh báo), KHÔNG loại cả site khỏi snapshot.
+- Rollback snapshot = phát version MỚI mang nội dung cũ; edge từ chối version không tăng.
+
+### SSRF và đầu vào ngoài
+- Mọi URL do người dùng cấu hình (origin, webhook Slack, SIEM, DNS provider) đi qua pkg/netguard (kiểm tra mọi IP trả về, ghim IP khi dial, không proxy từ biến môi trường, không theo redirect nội bộ).
+- RequestID luôn do server sinh; dữ liệu client phản chiếu ra response được escape; log dùng %q.
+
+### Toolchain
+- Go theo go.mod (bản vá mới nhất nhánh 1.26); golangci-lint v2.15.0, govulncheck v1.10.0; không //nolint trừ khi chứng minh false positive kèm test (hiện có 10 chỗ đã được duyệt, thêm mới phải ghi DECISIONS.md).

@@ -134,6 +134,12 @@ paths:
       security: [{BearerAuth: []}]
       parameters: [{in: path, name: tenant_id, required: true, schema: {type: string, format: uuid}}]
       responses: {'200': {description: Current plan and limits}, '403': {$ref: '#/components/responses/Problem'}}
+  /tenants/{tenant_id}/sites:
+    get:
+      operationId: listSites
+      security: [{BearerAuth: []}]
+      parameters: [{in: path, name: tenant_id, required: true, schema: {type: string, format: uuid}}]
+      responses: {'200': {description: Sites in this tenant}, '403': {$ref: '#/components/responses/Problem'}}
 components:
   securitySchemes:
     BearerAuth: {type: http, scheme: bearer, bearerFormat: JWT}

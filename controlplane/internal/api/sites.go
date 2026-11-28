@@ -17,6 +17,25 @@ func (s *Server) siteService() site.Service {
 	return site.Service{Pool: s.pool.Pool, Quota: s.entitlements}
 }
 
+func (s *Server) listSites(w http.ResponseWriter, r *http.Request) {
+	p := getPrincipal(r)
+	tenantID, err := uuid.Parse(chi.URLParam(r, "tenant_id"))
+	if err != nil || tenantID != p.tenantID {
+		problem.Write(w, r, http.StatusNotFound, "not_found", "Not found", "Resource not found")
+		return
+	}
+	items, err := s.siteService().List(r.Context(), tenantID, p.userID)
+	if err != nil {
+		code := http.StatusInternalServerError
+		if errors.Is(err, tenant.ErrForbidden) {
+			code = http.StatusForbidden
+		}
+		problem.Write(w, r, code, "site_list_failed", "Unable to list sites", "Sites could not be loaded")
+		return
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{"sites": items})
+}
+
 func (s *Server) createSite(w http.ResponseWriter, r *http.Request) {
 	p := getPrincipal(r)
 	tenantID, err := uuid.Parse(chi.URLParam(r, "tenant_id"))

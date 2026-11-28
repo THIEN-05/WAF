@@ -829,4 +829,107 @@ Lấy log còn thiếu cho từng run: `gh run list --commit <commit>`, sau đó
 - **Đã triển khai:** `cmd/ingest` nhận NATS `edge.logs.v1` và HTTPS/mTLS `POST /v1/ingest`; mTLS NATS bắt buộc ở production. Processor giới hạn compressed/decompressed size/rows, zstd decode, validate schema wafcore, resolve site/tenant + retention từ Redis cache với Postgres authoritative fallback và ghi đè tenant edge gửi. Batcher bounded, flush 1s/10,000 dòng; ClickHouse HTTP JSONEachRow writer và schema SQL khớp 5.10; lỗi payload/write được dead-letter. API overview/timeseries/top xác thực tenant qua Postgres, lọc tenant/site trong từng truy vấn ClickHouse, giới hạn retention/rows/timeout, Redis cache 20s. Reference data có HTTPS guarded fetch, explicit license gate, normalizer blocklist/MMDB/managed rules và anomaly guard giữ bản hiện hành.
 - **Đã xác minh cục bộ (Windows):** `go test -count=1 ./controlplane/internal/analytics ./controlplane/internal/referencedata ./controlplane/cmd/ingest ./controlplane/internal/api` → PASS; `go test -tags=integration -run '^$' ./controlplane/internal/analytics` → PASS compile-only. Test ClickHouse dùng RoundTripper giả; không phải ClickHouse thật. Chưa có số hiệu năng thực, không ghi số giả.
 - **Chưa xác minh:** ClickHouse thật; benchmark/load test thật; migration/service config; TLS/mTLS listener/NATS end-to-end; Postgres/Redis analytics IDOR/retention/cache integration; full-repo lint/vet/build/race sau thay đổi; CI GitHub. Windows sandbox chặn loopback, `go -race` cần CGO; môi trường này không có ClickHouse/Postgres/NATS.
-- **Nợ kỹ thuật:** TODO-P10-1 chạy job `analytics-integration` ClickHouse thật trên CI và lấy output/benchmark. TODO-P10-2 wiring source refresh scheduler, versioned repository, warning store và publish snapshot; chưa bật feed nào vì giấy phép cần xác nhận theo từng nguồn. TODO-P10-3 exactly-once/redelivery dedupe cho event giữa nhiều envelope và `site_stats_1m` (envelope edge chưa có batch ID). TODO-P10-4 thêm end-to-end HTTPS mTLS/Redis/Postgres ingest test và analytics API IDOR/retention tests. TODO-P10-5 giới hạn credential `waf_worker` cho ingest resolver hoặc tách read-only role.
+- **Nợ kỹ thuật:** TODO-P9C-1 chạy job `analytics-integration` ClickHouse thật trên CI và lấy output/benchmark. TODO-P9C-2 wiring source refresh scheduler, versioned repository, warning store và publish snapshot; chưa bật feed nào vì giấy phép cần xác nhận theo từng nguồn. TODO-P9C-3 exactly-once/redelivery dedupe cho event giữa nhiều envelope và `site_stats_1m` (envelope edge chưa có batch ID). TODO-P9C-4 thêm end-to-end HTTPS mTLS/Redis/Postgres ingest test và analytics API IDOR/retention tests. TODO-P9C-5 giới hạn credential `waf_worker` cho ingest resolver hoặc tách read-only role.
+
+## Web dashboard — initial implementation
+
+- **Đã triển khai:** Next.js App Router + TypeScript + Tailwind CSS, TanStack Query, Recharts; TypeScript client sinh từ `controlplane/openapi/v1.yaml`; bộ chuyển ngôn ngữ vi/en cơ bản; responsive layout và keyboard focus states. Access JWT chỉ ở module memory; refresh/CSRF HttpOnly cookie đi qua same-origin server proxy. Nonce CSP không cho `unsafe-eval` hoặc inline script; log attacker-controlled fields render bằng React text nodes. Có auth/register/2FA input, overview/analytics, site list, 4-step create flow, site summary, members/API key view và placeholder rõ cho module chưa có API. Monitor mode/Under Attack confirmation hiển thị; thay đổi bị khóa nếu backend chưa có endpoint.
+- **Đã xác minh (Windows workspace):** `npm ci` cài sạch từ lockfile; `npm run generate:api` sinh `web/generated/api.d.ts`; `npm run lint` và `npm run typecheck` sạch; production `npm run build` thành công khi chạy quyền thường hóa workspace; `npm run test:e2e` → 1 Playwright test PASS với mock API, gồm signup, login, wizard, analytics, CSP/cookie checks và XSS log rendering (không tạo `<img>`). `npm audit` → `found 0 vulnerabilities`; các bản đã ghim: Next `15.5.29`, Playwright `1.65.1`, Sharp `0.35.5`, PostCSS override `8.5.34`. Node cục bộ `23.1.0` báo EBADENGINE; `.nvmrc` và CI ghim Node 24.
+- **Đã xác minh Go (Windows):** `go test -count=1 ./controlplane/internal/site ./controlplane/internal/api` → PASS; `go vet ./controlplane/internal/site ./controlplane/internal/api` và `go build ./controlplane/internal/site ./controlplane/internal/api` → exit 0. `go test -race -count=1` cùng hai package dừng vì `go: -race requires cgo; enable cgo by setting CGO_ENABLED=1`. `go run oapi-codegen@v2.9.0` không tải được module do proxy.golang.org DNS bị chặn; OAS client TypeScript đã sinh thành công, Go generated models không đổi vì generator chỉ sinh models.
+- **Đã thay đổi CP:** thêm GET tenant-scoped/RBAC `/v1/tenants/{tenant_id}/sites`, khai báo trong OpenAPI để dashboard có danh sách site.
+- **Chưa xác minh:** chạy với CP, Postgres, Redis, ClickHouse thật; email/TOTP thực; Go full-repo race trên Linux/WSL; CI GitHub. Playwright dùng mock, không chứng minh backend/auth/analytics thật.
+- **Nợ kỹ thuật:** TODO-WEB-1 backend APIs cho rule DSL validate/save + rollout counts; TODO-WEB-2 billing/checkout/invoices; TODO-WEB-3 alerts/audit log/security event detail; TODO-WEB-4 DNS proof refresh/status và TLS/origin/settings APIs; TODO-WEB-5 hoàn thiện dịch thuật vi/en toàn màn hình và kiểm thử accessibility tự động.
+- **CI:** thêm `web-check` job với Node 24; chạy `npm ci`, kiểm tra client sinh, npm audit, lint/typecheck/build và Playwright trên production build.
+
+## Gate 0 — kiểm kê phase và trạng thái hiện tại (2026-11-28)
+
+### Git và phân loại thay đổi chưa commit
+
+- Nhánh hiện tại: `phase-9b`, HEAD `6de1c9d` (`phase-9b: drop objects owned by fixture roles`), trỏ cùng `origin/phase-9b`. `main`=`7e5cec6` và `phase-9a`=`36ca8d8` đều có remote; `phase-9a` đã được merge vào `main` qua `7e5cec6`.
+
+| Nhánh | Điểm tách/nền có thể xác định từ lịch sử | Có trên origin | Commit gần nhất | Migration thuộc nhánh/lịch sử riêng |
+|---|---|---|---|---|
+| `main` | Nhánh chuẩn; nền repository trước phase 9a là `be8f51d` | Có, `origin/main` | `7e5cec6` merge PR P9a | `00001`–`00005` |
+| `phase-9a` | Tách từ `be8f51d` | Có, `origin/phase-9a` | `36ca8d8` | `00005`; `00001`–`00004` đã có ở nền |
+| `phase-9b` | Tách từ `36ca8d8`; merge `main` tại `5590632` | Có, `origin/phase-9b` | `6de1c9d` | `00006`–`00008`; kế thừa `00001`–`00005` |
+
+- Các commit P9a đã nằm trong `main`, không còn commit riêng khi so `main..phase-9a`.
+- Chưa có nhánh `phase-9c`, `phase-10`, `phase-11` hoặc `phase-12`. Phần analytics/reference data hiện nằm trong commit `6f01f6c` (`9c-fix-1`) bên trong `phase-9b`; commit này thêm migration **không có**. Vì vậy P9c chưa phải một nhánh/PR riêng.
+- Migration đang có trên `main`: `00001`–`00005`; trên `phase-9b`: `00001`–`00008`. Số migration trùng giữa nhánh main/P9a/P9b là `00001`–`00005` vì P9b kế thừa main/P9a, không phải migration cạnh tranh. `00006`–`00008` chỉ xuất hiện trên P9b. Không thấy hai migration khác nhau dùng cùng số trong các nhánh hiện có.
+- Thay đổi chưa commit được phân loại như sau; nhóm dashboard chưa được commit và đang nằm lẫn trên nhánh P9b:
+
+| Nhóm | Đường dẫn đang thay đổi | Phân loại |
+|---|---|---|
+| Dashboard | `web/**` (toàn bộ file mới), `.github/workflows/ci.yml`, `.gitignore` | Web dashboard/CI web-check; chưa commit |
+| Dashboard — API hỗ trợ | `controlplane/internal/api/server.go`, `controlplane/internal/api/sites.go`, `controlplane/internal/site/service.go`, `controlplane/openapi/v1.yaml` | GET tenant-scoped site list + OpenAPI; chưa commit, cần mã sinh Go/OpenAPI nếu generator có output liên quan |
+| Dashboard — tài liệu | `docs/PROGRESS.md` (gồm phần Web dashboard vừa ghi nhận và Gate 0) | Trộn cập nhật dashboard với kiểm kê; nên tách commit tài liệu theo phạm vi |
+| Khác | `AGENTS.md` | Quy tắc bổ sung P0–P9c; chưa commit, không phải code dashboard |
+
+Không có thay đổi chưa commit thuộc P9a snapshot, P9b fleet/certs, P9c ingest/analytics/reference data hoặc P8 rules/billing ngoài các file API/OpenAPI nêu trên. Không dùng `git add -A`. Khi tách commit, dùng đường dẫn cụ thể:
+
+```powershell
+git add web .gitignore .github/workflows/ci.yml
+git add controlplane/internal/api/server.go controlplane/internal/api/sites.go controlplane/internal/site/service.go controlplane/openapi/v1.yaml
+git add AGENTS.md
+git add docs/PROGRESS.md
+```
+
+Các lệnh trên chỉ là đề xuất; chưa stage gì. Trước mỗi commit kiểm tra `git status --short`, `make check-generated` và bảo đảm không có artifact/test output rác. Nếu `make gen` làm đổi generated source, đưa file sinh tương ứng vào cùng commit với OpenAPI/API.
+
+### Phase inventory (phạm vi và bằng chứng trong workspace)
+
+“Xong” ở bảng dưới có nghĩa là phạm vi MVP được triển khai theo ghi nhận hiện có, không đồng nghĩa mọi kiểm thử dịch vụ thật/CI mới nhất đã được xác minh. Không có commit riêng cho các phase cũ; hash là điểm lịch sử gần nhất có thể đối chiếu trong nhánh hiện tại.
+
+| Phase | Trạng thái thật | Nhánh/commit tham chiếu | File chính | Bằng chứng xác minh đã ghi |
+|---|---|---|---|---|
+| P0 | Một phần: scaffold chạy; môi trường/Compose chưa xác minh đầy đủ | lịch sử `main`, nền `be8f51d` | `Makefile`, `deploy/docker-compose.yml`, `cmd/`, `.github/workflows/ci.yml` | Go unit/build và compose config từng chạy; Docker pull/up và một số công cụ còn bị sandbox/mạng chặn |
+| P1 | MVP xong; xác minh CI hiện tại chưa có | lịch sử `main`, `be8f51d` | `pkg/wafcore/**`, `test/fixtures/snapshot.sample.yaml` | YAML round-trip, golden DSL, fuzz/benchmark được ghi trong lịch sử; CI của đúng HEAD chưa kiểm tra ở lượt này |
+| P2 | MVP xong, còn nợ vận hành | lịch sử `main`, gần nhất trước P3 | `edge/internal/{listener,router,proxy,configsync}` | lint/vet/build và unit đã từng xanh; loopback phụ thuộc quyền môi trường; race/CI mới nhất chưa xác minh ở lượt này |
+| P3 | MVP xong; benchmark/test unit có | lịch sử `main` | `edge/internal/{access,ratelimit}` | tests về key cap, overflow, spoofed XFF, Geo fail-mode, ban expiry và benchmark được ghi; Redis thật/race cần Linux xác nhận |
+| P4f | Thiết kế work-budget/fuse và perf gate đã sửa; status vận hành một phần | lịch sử `main`, các commit P4f trong `PROGRESS.md` | `edge/internal/waf/**`, `edge/internal/waf/perf_test.go` | WSL và GitHub runner measurements do người dùng cung cấp, CI perf correctness được ghi; kiểm tra đúng HEAD hiện tại chưa chạy |
+| P5a | Một phần/hardening có code; independent fingerprint evidence còn nợ | lịch sử `main` | `edge/internal/listener/fingerprint.go`, `edge/internal/bot/`, `edge/internal/reqctx/` | Unit tests/CI cũ được ghi; độc lập vector JA3/JA4 và full Linux fuzz/runtime cần xem các TODO lịch sử, không coi là đóng hoàn toàn |
+| P5b | Stub/một phần; không có phase/commit P5b độc lập rõ trong lịch sử đang checkout | lịch sử `main` | `edge/internal/bot/` | Challenge/bot MVP có test; captcha/provider và phần production chưa có bằng chứng hoàn tất riêng |
+| P6a | Một phần: snapshot/config sync, metrics/log telemetry MVP | lịch sử `main`, `docs/PROGRESS.md` §P6a/P12 | `edge/internal/configsync/`, `edge/internal/telemetry/`, `pkg/wafcore/` | Unit có ghi; NATS thật và telemetry bền vững còn nợ theo TODO-P12 |
+| P6b | Stub/chưa hoàn tất: production key delivery/SecretStore | lịch sử `main` | `edge/internal/certs/`, `controlplane/internal/platform/secret/` | Interface/fake/dev store có; KMS/HSM bền vững chưa xác minh |
+| P7 — site/domain/origin | Một phần; chuyển tiếp P8a, chưa đóng | lịch sử `main`, migrations `00001`–`00004` | `controlplane/internal/site/`, `pkg/netguard/` | WSL từng cung cấp kết quả integration; docs vẫn ghi nợ worker probe, idempotency, ETag và outbox |
+| P8 — rules | Một phần/validator MVP | lịch sử `main` | `controlplane/internal/rules/`, `pkg/wafcore/` | DSL/CSV validation có unit; CRUD/history/rollback/ETag/Idempotency còn TODO-P7-RULES-1 |
+| P8 — billing | Stub/interface | lịch sử `main` | `controlplane/internal/billing/` | FakeProvider và signature verifier có unit; Stripe thật, checkout/webhook worker/reconcile còn TODO-P7-BILLING-1 |
+| P8a — site/domain/origin hardening | Một phần, chưa đóng | `main` (P8a-fix-4 trong lịch sử) | `controlplane/internal/site/`, `controlplane/internal/integration/`, migrations `00004` | Có báo cáo WSL cũ; các TODO worker probe, outbox delivery, idempotency/ETag và xác minh đúng HEAD vẫn mở |
+| P8b/P9a — snapshot | Một phần, chưa đóng toàn bộ yêu cầu thiết kế | `main`/`phase-9a` commit `36ca8d8`; migration `00005` | `controlplane/internal/snapshot/`, `edge/internal/configsync/`, `controlplane/internal/integration/snapshot_integration_test.go` | WSL/CI từng báo integration PASS và ~49–70 ms ở commit c4eb06d trở về trước; các TODO S3, canary, emergency channel, at-least-once còn mở. Đúng commit hiện tại chưa được kiểm tra CI ở lượt này |
+| P9a | Snapshot work đã merge vào main; branch hiện không còn ahead | `phase-9a`=`36ca8d8`, merged qua `main`=`7e5cec6` | cùng nhóm snapshot ở trên | Có bằng chứng WSL/CI lịch sử; không suy ra CI mới nhất xanh |
+| P9b — fleet/certs | MVP đã triển khai; verify còn một phần | `phase-9b`=`6de1c9d`, migrations `00006`–`00008` | `controlplane/internal/fleet/`, `controlplane/internal/certs/`, `controlplane/cmd/worker/` | Integration test files hiện có; docs ghi chưa xác minh full service run/CI mới nhất; TODO SecretStore/HSM và role fleet còn mở |
+| P9c — ingest/analytics/reference data | MVP code có nhưng phần xác minh dịch vụ còn thiếu | đang nằm trong `phase-9b`, commit `6f01f6c`; chưa có `phase-9c` | `controlplane/cmd/ingest/`, `controlplane/internal/analytics/`, `controlplane/internal/referencedata/`, `controlplane/clickhouse/schema.sql` | Windows unit tests/compile-only được ghi; ClickHouse thật, end-to-end mTLS/Redis/Postgres, CI và benchmark chưa xác minh. Nợ đã đổi sang TODO-P9C-1…5 |
+| P10 — dashboard | Một phần, chưa commit | working tree trên `phase-9b`, base `6de1c9d` | `web/**`, CP site list/OpenAPI | Bản ghi trước đó: npm audit/lint/typecheck/build và một Playwright mock test PASS trên Windows; backend thật, full Go race và CI chưa xác minh. Thay đổi hiện vẫn uncommitted |
+| P11 — notify/scheduler/back-office | Chưa làm | chưa có nhánh/commit | `controlplane/internal/notify/`, scheduler/admin/API/UI | Chưa có implementation hoặc test được ghi nhận |
+| P12 — E2E/chaos/load/security/deploy/runbook | Chưa làm theo kế hoạch mới; phần P12 telemetry cũ là phase khác | chưa có nhánh/commit cho kế hoạch này | `deploy/`, `test/`, `docs/RUNBOOK.md` | Hiện có Compose dev, k6 rate-limit script và WAF corpus tooling; chưa có e2e compose hai edge, chaos suite, load/security report tổng thể, Terraform/deployment pipeline hoặc runbook DoD hoàn chỉnh |
+
+### Đề xuất thứ tự nhánh/PR — chưa thực hiện
+
+1. `phase-9a`: đã merge vào `main` (`7e5cec6`), không cần PR gộp lại.
+2. Theo thứ tự mong muốn, trước tiên tạo PR P9b chỉ với fleet/certs: nhánh mới từ `main`, mang các commit fleet `6f283a1`, `5b54323`, `1fe03d3` sau review file-level dependency, rồi chạy toàn bộ verification. Đây là commit mới bằng cherry-pick, không rewrite hay xóa lịch sử hiện có.
+3. Sau khi P9b vào main, tạo PR P9c từ main mới nhất bằng các commit analytics/referencedata cần thiết, bắt đầu ở `6f01f6c`. Phải phân loại từng commit sau đó (`1cf7769`, `c380020`, `46bd91a`, `c0d095e`, `21b0cce`, `6de1c9d`) theo `git show --stat` vì có thể chứa cả fixture/cleanup chung; không cherry-pick mù. Dashboard theo sau P9c trong PR riêng. Gate 0 không tạo nhánh hay cherry-pick.
+4. Dashboard: tách thành PR riêng sau P9c/API nền, vì dashboard phụ thuộc API analytics/sites và OpenAPI. Tạo nhánh từ main đã cập nhật rồi mang các file dashboard/API đã phân loại sang commit phù hợp; giữ AGENTS/docs độc lập nếu cần.
+
+Xung đột dự kiến: migration `00006`–`00008` chỉ có trên P9b; analytics P9c hiện không thêm migration nhưng có các sửa tiếp theo trong cùng P9b; OpenAPI và mã sinh sqlc/oapi-codegen có thể lệch khi tách API/dashboard; `docs/PROGRESS.md` có xung đột chắc chắn do mỗi nhánh cập nhật cùng file. P9a không còn xung đột merge vì đã vào main. Không có migration số trùng giữa nhánh đang thấy; vẫn phải kiểm tra danh sách main trước migration mới.
+
+### P9b verification matrix — mã/test có sẵn so với trạng thái chạy
+
+| Hạng mục | Test/code có trong repo | Trạng thái chứng cứ hiện có | Lệnh WSL/Linux chạy lại |
+|---|---|---|---|
+| Fleet enrollment, bootstrap token dùng một lần, heartbeat, DNS state, cert revoke | `TestFleetEnrollmentHeartbeatDNSAndCertificateRevocationIntegration`, `TestBootstrapTokenConcurrentRegistrationIsSingleUseIntegration` | Test tích hợp có; lần chạy trên dịch vụ thật cho đúng HEAD `6de1c9d` chưa được cung cấp/xác minh | `CP_INTEGRATION_REQUIRED=1 go test -tags=integration -race -count=20 ./controlplane/internal/integration` |
+| Cert renewal backoff/SecretStore | `TestCertificateRenewalBackoffAndSecretStoreIntegration` | Có integration assertion; Postgres/CA key handling trên đúng HEAD chưa xác minh | cùng lệnh integration ở trên |
+| ACL fleet, secret_ref, RLS/cleanup | `TestFleetInfrastructurePrivilegesIntegration`, `TestCertificateSecretReferenceIsNotReadableOrPublicIntegration`, schema cleanup/allowlist tests | Test có; không có kết quả ACL SQL mới nhất trong phiên này | integration command, rồi truy vấn grants theo test/docs/DECISIONS |
+| CSR malicious, rate limit bootstrap, cert serial/revocation matrix, sweeper clock, DNS provider failure/churn, CA rotation/key scan | Có một phần test fleet/cert, nhưng không tìm thấy bằng chứng tự động cho đầy đủ từng nhánh kịch bản P9b-verify | Chưa xác minh đầy đủ; không kết luận đã được test chỉ từ việc package có test | `rg -n "CSR|RateLimit|Expired|Revok|Rotation|Sweeper|DNSProvider|Secret" controlplane/internal/integration` rồi chạy targeted tests và full integration |
+| API internal bind/network flag; role `waf_fleet` NOBYPASSRLS | Code hiện dùng worker; docs còn TODO-P9B-9 | Chưa tách role; đây là nợ thiết kế đang mở | kiểm thử ACL sau migration + full integration; xem TODO-P9B-9 |
+| CA SecretStore bền vững/HSM | dev in-memory/file interface; docs còn TODO-P9B-8 | Chưa làm production; không phải test đỏ mà là phạm vi chưa triển khai | chưa có lệnh xác minh implementation chưa tồn tại |
+| CI GitHub đúng HEAD | Không lấy được run/log hiện tại trong lượt này | Chưa xác minh; không tuyên bố xanh | `gh run list --branch phase-9b --limit 10`; sau đó `gh run view <RUN_ID> --log-failed` |
+
+### Kiểm tra Gate 0 trên máy này
+
+- Gate 0 này không sửa code và không stage/commit/push/merge.
+- Theo quy tắc bổ sung của AGENTS, Windows sandbox không chạy được `-race`, Postgres/Redis/NATS/ClickHouse thật, Docker, Bash, `make` hoặc `govulncheck`; các mục này cần WSL/CI và phải ghi rõ lệnh chạy lại.
+- Chưa có kết quả CI GitHub mới cho đúng commit. Tình trạng CI trong các mục phase cũ là lịch sử/bằng chứng được ghi tại thời điểm đó, không phải xác nhận cho HEAD hiện tại.
+- **Đã chạy trong lượt Gate 0 (Windows workspace, working tree hiện tại):** `golangci-lint run ./...` → `0 issues.`; `go vet ./...` → exit 0, không output; `go build ./...` → exit 0, Go in cảnh báo không ghi được module stat cache (`Access is denied`); `go test -count=1 ./controlplane/... ./pkg/...` → PASS mọi package (có package không có test); `git diff --check` → exit 0 (chỉ cảnh báo CRLF/working tree ở `AGENTS.md` và `docs/PROGRESS.md`).
+- **Còn đỏ/chưa chạy trong Gate 0:** `go test -count=1 ./...` → FAIL tại loopback tests của `edge/internal/bot`, `edge/internal/edgecore`, `edge/internal/listener`, `edge/internal/proxy`; log là Windows `connectex ... forbidden by its access permissions` khi kết nối `127.0.0.1`, không phải test assertion logic đã xác minh trên Linux. `go test -race -count=1 ./...` chưa chạy được do Windows Go toolchain không có CGO; Postgres/NATS/Redis/ClickHouse integration, `make check-generated`, SQL guard, `govulncheck` và GitHub Actions cũng chưa chạy trong lượt này.
+- **WSL/Linux lệnh chạy lại:** `golangci-lint run ./...`; `go vet ./...`; `go build ./...`; `go test -race -count=1 ./...`; `CP_INTEGRATION_REQUIRED=1 go test -tags=integration -race -count=20 ./controlplane/...` hai lần trên cùng DB; `make check-generated`; `govulncheck ./...`; `bash scripts/check-controlplane-sql.sh`; kiểm tra GitHub bằng `gh run list --branch phase-9b --limit 10` rồi `gh run view <RUN_ID> --log-failed`.
+- Kiểm kê nhãn: không còn `TODO-P10-*` cho analytics sau khi đổi thành `TODO-P9C-1`…`TODO-P9C-5`; trong `docs/PROGRESS.md` không có `TODO-P8B-*` nào cần đổi sang `TODO-P9A-*`.
