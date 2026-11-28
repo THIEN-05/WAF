@@ -8,6 +8,9 @@
 /web/node_modules/
 /web/.next/
 /web/out/
+/web/test-results/
+/web/playwright-report/
+/web/*.tsbuildinfo
 /coverage.out
 /coverage.html
 /edge/internal/waf/perf-results.json

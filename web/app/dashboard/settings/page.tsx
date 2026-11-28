@@ -1,0 +1,8 @@
+"use client";
+import { useQuery } from "@tanstack/react-query"; import { api } from "@/lib/api"; import { useAuth } from "@/lib/auth";
+type Row=Record<string,unknown>;const sections=["Billing & invoices","Members","API keys","Alerts","Audit log"];
+export default function Settings(){const {session}=useAuth();const members=useQuery({queryKey:["members",session?.tenant_id],enabled:!!session?.tenant_id,queryFn:()=>api<{members:Row[]}|Row[]>(`/v1/tenants/${session!.tenant_id}/members`)});const keys=useQuery({queryKey:["api-keys",session?.tenant_id],enabled:!!session?.tenant_id,queryFn:()=>api<{api_keys:Row[]}|Row[]>(`/v1/tenants/${session!.tenant_id}/api-keys`)});return <><h1 className="title">Tổ chức và tài khoản</h1><p className="subtitle">Thành viên và API key có API hiện tại; billing, alert và audit đang chờ backend.</p><div className="grid grid-2">{sections.map(s=><section className="card" key={s}><h2>{s}</h2>{s==="Members"?<SafeRows data={members.data} loading={members.isLoading}/>:s==="API keys"?<SafeRows data={keys.data} loading={keys.isLoading}/>:<><p className="muted">API chưa được cung cấp ở backend hiện tại.</p><button className="btn secondary" disabled>Chưa khả dụng</button></>}</section>)}</div></>}
+function SafeRows({data,loading}:{data:unknown;loading:boolean}){if(loading)return <p>Đang tải…</p>;const rows=Array.isArray(data)?data:Object.values((data??{}) as Record<string,unknown>).find(Array.isArray) as Row[]|undefined;return rows?.length?<ul>{rows.map((r,i)=><li key={i}>{String(r.email??r.name??r.id??"Thành viên")}{r.role?` · ${String(r.role)}`:""}</li>)}</ul>:<p className="muted">Không có dữ liệu hoặc API chưa cho phép.</p>}
+
+
+

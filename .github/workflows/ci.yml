@@ -8,6 +8,39 @@ permissions:
   contents: read
 
 jobs:
+  web-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install locked web dependencies
+        working-directory: web
+        run: npm ci
+      - name: Check generated OpenAPI client
+        working-directory: web
+        run: |
+          npm run generate:api
+          git diff --exit-code -- generated/api.d.ts
+      - name: Audit web dependencies
+        working-directory: web
+        run: npm audit --audit-level=high
+      - name: Lint, typecheck, and build
+        working-directory: web
+        run: |
+          npm run lint
+          npm run typecheck
+          npm run build
+      - name: Install Playwright Chromium
+        working-directory: web
+        run: npx playwright install --with-deps chromium
+      - name: Browser end-to-end tests
+        working-directory: web
+        run: npx playwright test
+
   lint:
     runs-on: ubuntu-latest
     steps:
