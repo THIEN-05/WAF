@@ -354,6 +354,13 @@ func TestSnapshotOutboxNATSSigningAndMTLSEndpointIntegration(t *testing.T) {
 	if err != nil || response.StatusCode != http.StatusForbidden {
 		t.Fatalf("revoked client certificate status=%v err=%v, want 403", response.StatusCode, err)
 	}
+	if _, err = admin.Exec(ctx, `UPDATE public.edges SET status='decommissioned' WHERE id=$1`, edgeID); err != nil {
+		t.Fatal(err)
+	}
+	response, _, err = requestSnapshot("&since=0")
+	if err != nil || response.StatusCode != http.StatusForbidden {
+		t.Fatalf("decommissioned edge certificate status=%v err=%v, want 403", response.StatusCode, err)
+	}
 	noCertClient := clientFor()
 	if _, _, err = requestSnapshotWith(noCertClient, edgeID.String(), "&since=0"); err == nil {
 		t.Fatal("mTLS endpoint accepted a connection without a client certificate")

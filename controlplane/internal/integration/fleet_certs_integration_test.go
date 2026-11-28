@@ -10,6 +10,8 @@ import (
 	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"os"
@@ -30,7 +32,11 @@ func TestFleetEnrollmentHeartbeatDNSAndCertificateRevocationIntegration(t *testi
 	cleanup := cleanupForTest(t, admin, redisClient)
 	worker := workerRolePool(t, ctx, admin, os.Getenv("DATABASE_URL"), cleanup)
 	now := time.Now().UTC()
-	ca, caPEM, err := fleet.NewDevelopmentAuthority(now)
+	caPEM, caPrivatePEM, err := fleet.NewDevelopmentAuthorityPEM(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca, err := fleet.NewAuthorityFromPEM(caPEM, caPrivatePEM)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -44,6 +50,13 @@ func TestFleetEnrollmentHeartbeatDNSAndCertificateRevocationIntegration(t *testi
 		bootstrap, e := service.CreateBootstrapToken(ctx, region, "integration")
 		if e != nil {
 			t.Fatal(e)
+		}
+		rawToken, decodeErr := base64.RawURLEncoding.DecodeString(bootstrap.Token)
+		if decodeErr != nil || len(rawToken) < 16 {
+			t.Fatalf("bootstrap token has less than 128 bits of entropy: decoded_bytes=%d err=%v", len(rawToken), decodeErr)
+		}
+		if want := clock.Add(time.Hour); !bootstrap.ExpiresAt.Equal(want) {
+			t.Fatalf("bootstrap token expiry=%s, want exactly one hour from issue time (%s)", bootstrap.ExpiresAt, want)
 		}
 		cleanup.edge(bootstrap.EdgeID)
 		var storedHash []byte
@@ -63,10 +76,16 @@ func TestFleetEnrollmentHeartbeatDNSAndCertificateRevocationIntegration(t *testi
 			t.Fatal(e)
 		}
 		csr := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csrDER})
+		if _, e = workerFleet.Register(ctx, "wrong-"+bootstrap.Token, csr, caPEM); !errors.Is(e, fleet.ErrBootstrapRejected) {
+			t.Fatalf("invalid bootstrap token error=%v, want generic rejection", e)
+		}
 		workerFleet.CertificateLifetime = lifetime
 		registration, e := workerFleet.Register(ctx, bootstrap.Token, csr, caPEM)
 		if e != nil {
 			t.Fatal(e)
+		}
+		if registration.EdgeID != bootstrap.EdgeID {
+			t.Fatalf("registration escaped token-bound edge identity: got=%s want=%s", registration.EdgeID, bootstrap.EdgeID)
 		}
 		if _, e = workerFleet.Register(ctx, bootstrap.Token, csr, caPEM); !errors.Is(e, fleet.ErrBootstrapRejected) {
 			t.Fatalf("reused bootstrap token accepted: %v", e)
@@ -84,6 +103,7 @@ func TestFleetEnrollmentHeartbeatDNSAndCertificateRevocationIntegration(t *testi
 	first, cert1 := register(24 * time.Hour)
 	second, cert2 := register(24 * time.Hour)
 	good := fleet.Heartbeat{SnapshotVersion: 1, CPUPercent: 12.5, MemoryBytes: 1024, RPS: 10, ErrorRate: .01, P99Millis: 50}
+	dns := &fleet.FakeDNS{}
 	for i := 0; i < 3; i++ {
 		if err = service.Heartbeat(ctx, first.EdgeID, cert1.Serial, good); err != nil {
 			t.Fatalf("first edge heartbeat %d: %v", i, err)
@@ -91,6 +111,20 @@ func TestFleetEnrollmentHeartbeatDNSAndCertificateRevocationIntegration(t *testi
 		if err = service.Heartbeat(ctx, second.EdgeID, cert2.Serial, good); err != nil {
 			t.Fatalf("second edge heartbeat %d: %v", i, err)
 		}
+		if i < 2 {
+			if err = service.SweepHealth(ctx, map[string]fleet.DNSProvider{"integration": dns}, time.Minute, 3, 1); err != nil {
+				t.Fatalf("DNS sweep after healthy heartbeat %d: %v", i+1, err)
+			}
+			if dns.Records[first.Region][first.EdgeID] || dns.Records[second.Region][second.EdgeID] {
+				t.Fatalf("DNS added an edge before three consecutive healthy heartbeats: %+v", dns.Records)
+			}
+		}
+	}
+	// The threshold is reached, but a provider failure must not falsely mark an
+	// edge as published in DNS or damage its healthy state.
+	dns.Fail = true
+	if err = service.SweepHealth(ctx, map[string]fleet.DNSProvider{"integration": dns}, time.Minute, 3, 1); err == nil {
+		t.Fatal("DNS provider failure was not reported")
 	}
 	var firstState, secondState string
 	if err = admin.QueryRow(ctx, `SELECT status FROM public.edges WHERE id=$1`, first.EdgeID).Scan(&firstState); err != nil {
@@ -99,10 +133,32 @@ func TestFleetEnrollmentHeartbeatDNSAndCertificateRevocationIntegration(t *testi
 	if err = admin.QueryRow(ctx, `SELECT status FROM public.edges WHERE id=$1`, second.EdgeID).Scan(&secondState); err != nil {
 		t.Fatal(err)
 	}
-	if firstState != "ready" || secondState != "ready" {
-		t.Fatalf("heartbeat states first=%s second=%s", firstState, secondState)
+	var firstPresent, secondPresent bool
+	if err = admin.QueryRow(ctx, `SELECT dns_present FROM public.edges WHERE id=$1`, first.EdgeID).Scan(&firstPresent); err != nil {
+		t.Fatal(err)
 	}
-	dns := &fleet.FakeDNS{}
+	if err = admin.QueryRow(ctx, `SELECT dns_present FROM public.edges WHERE id=$1`, second.EdgeID).Scan(&secondPresent); err != nil {
+		t.Fatal(err)
+	}
+	if firstState != "ready" || secondState != "ready" || firstPresent || secondPresent {
+		t.Fatalf("provider failure corrupted fleet state: first=%s/%v second=%s/%v", firstState, firstPresent, secondState, secondPresent)
+	}
+	var secondVersionBefore, secondVersionAfter int64
+	if err = admin.QueryRow(ctx, `SELECT snapshot_version FROM public.edges WHERE id=$1`, second.EdgeID).Scan(&secondVersionBefore); err != nil {
+		t.Fatal(err)
+	}
+	forgedHeartbeat := good
+	forgedHeartbeat.SnapshotVersion = 99
+	if err = service.Heartbeat(ctx, second.EdgeID, cert1.Serial, forgedHeartbeat); !errors.Is(err, fleet.ErrEdgeCertificateRejected) {
+		t.Fatalf("edge A certificate wrote edge B heartbeat: %v", err)
+	}
+	if err = admin.QueryRow(ctx, `SELECT snapshot_version FROM public.edges WHERE id=$1`, second.EdgeID).Scan(&secondVersionAfter); err != nil {
+		t.Fatal(err)
+	}
+	if secondVersionAfter != secondVersionBefore {
+		t.Fatalf("rejected cross-edge heartbeat changed edge B version: before=%d after=%d", secondVersionBefore, secondVersionAfter)
+	}
+	dns.Fail = false
 	if err = service.SweepHealth(ctx, map[string]fleet.DNSProvider{"integration": dns}, time.Minute, 3, 1); err != nil {
 		t.Fatal(err)
 	}
@@ -122,6 +178,9 @@ func TestFleetEnrollmentHeartbeatDNSAndCertificateRevocationIntegration(t *testi
 	}
 	if err = service.Decommission(ctx, first.EdgeID); err != nil {
 		t.Fatalf("decommission after DNS withdrawal: %v", err)
+	}
+	if err = service.Heartbeat(ctx, first.EdgeID, cert1.Serial, good); !errors.Is(err, fleet.ErrInvalidTransition) {
+		t.Fatalf("decommissioned edge accepted heartbeat: %v", err)
 	}
 	if service.CertificateActive(ctx, first.EdgeID, cert1.Serial) {
 		t.Fatal("decommissioned edge certificate remains active")
@@ -168,6 +227,21 @@ func TestFleetEnrollmentHeartbeatDNSAndCertificateRevocationIntegration(t *testi
 	}
 	if err = good.Validate(); err != nil {
 		t.Fatal(err)
+	}
+	var fleetRows string
+	if err = admin.QueryRow(ctx, `SELECT COALESCE(string_agg(row_data,''),'') FROM (
+  SELECT row_to_json(e)::text AS row_data FROM public.edges e WHERE e.id=ANY($1::uuid[])
+  UNION ALL SELECT row_to_json(b)::text FROM public.edge_bootstrap_tokens b WHERE b.edge_id=ANY($1::uuid[])
+  UNION ALL SELECT row_to_json(c)::text FROM public.edge_certificates c WHERE c.edge_id=ANY($1::uuid[])
+) AS fixture_rows`, cleanup.edges).Scan(&fleetRows); err != nil {
+		t.Fatal(err)
+	}
+	privateKeyJSON, err := json.Marshal(string(caPrivatePEM))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(privateKeyJSON) > 1 && bytes.Contains([]byte(fleetRows), privateKeyJSON[1:len(privateKeyJSON)-1]) {
+		t.Fatal("CA private key material was persisted in fleet database rows")
 	}
 	if err = (fleet.Heartbeat{CPUPercent: 101}).Validate(); err == nil {
 		t.Fatal("invalid heartbeat metrics accepted")

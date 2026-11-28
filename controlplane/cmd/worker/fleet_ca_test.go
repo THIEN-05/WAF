@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/json"
 	"encoding/pem"
 	"os"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/example/wafplatform/controlplane/internal/fleet"
 	"github.com/example/wafplatform/controlplane/internal/platform/secret"
 	"github.com/google/uuid"
 )
@@ -39,9 +41,16 @@ func TestDevelopmentEdgeCAUsesSecretStoreAndReturnsOnlyCertificate(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, _, _, err = authority.IssueCSR(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csrDER}), uuid.New(), time.Now(), time.Hour)
+	issuedPEM, serial, expiresAt, err := authority.IssueCSR(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csrDER}), uuid.New(), time.Now(), time.Hour)
 	if err != nil {
 		t.Fatalf("CA loaded back from SecretStore cannot sign: %v", err)
+	}
+	response, err := json.Marshal(fleet.Registration{Certificate: string(issuedPEM), CACertificate: string(caPEM), Serial: serial, ExpiresAt: expiresAt})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(response, storedKey) {
+		t.Fatal("registration response serialized the CA private key")
 	}
 }
 

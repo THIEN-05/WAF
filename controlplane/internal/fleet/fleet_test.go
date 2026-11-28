@@ -15,16 +15,24 @@ import (
 )
 
 func TestEdgeStateTransitions(t *testing.T) {
-	valid := []struct{ from, to State }{{Registering, Ready}, {Ready, Degraded}, {Degraded, Ready}, {Ready, Draining}, {Draining, Offline}, {Offline, Decommissioned}}
-	for _, pair := range valid {
-		if !CanTransition(pair.from, pair.to) {
-			t.Errorf("transition %s -> %s rejected", pair.from, pair.to)
-		}
+	states := []State{Registering, Ready, Degraded, Draining, Offline, Decommissioned}
+	allowed := map[[2]State]bool{
+		{Registering, Ready}:       true,
+		{Ready, Degraded}:          true,
+		{Ready, Draining}:          true,
+		{Ready, Offline}:           true,
+		{Degraded, Ready}:          true,
+		{Degraded, Draining}:       true,
+		{Degraded, Offline}:        true,
+		{Draining, Offline}:        true,
+		{Draining, Decommissioned}: true,
+		{Offline, Decommissioned}:  true,
 	}
-	invalid := []struct{ from, to State }{{Registering, Offline}, {Decommissioned, Ready}, {Draining, Ready}, {Ready, Registering}, {Offline, Registering}}
-	for _, pair := range invalid {
-		if CanTransition(pair.from, pair.to) {
-			t.Errorf("transition %s -> %s accepted", pair.from, pair.to)
+	for _, from := range states {
+		for _, to := range states {
+			if got, want := CanTransition(from, to), allowed[[2]State{from, to}]; got != want {
+				t.Errorf("CanTransition(%s, %s)=%v, want %v", from, to, got, want)
+			}
 		}
 	}
 }
@@ -42,6 +50,20 @@ func TestPlanDNSHysteresisAndSafety(t *testing.T) {
 	limited := PlanDNS([]DNSCandidate{{ID: a, Present: true, UnhealthyStreak: 3}, {ID: b, Present: true, UnhealthyStreak: 3}, {ID: c, Present: true}}, 1, 1)
 	if len(limited) != 1 {
 		t.Fatalf("withdrawal cap ignored: %+v", limited)
+	}
+}
+
+func TestPlanDNSDoesNotAddBeforeConsecutiveHealthyObservations(t *testing.T) {
+	id := uuid.New()
+	for streak := 0; streak < 3; streak++ {
+		got := PlanDNS([]DNSCandidate{{ID: id, HealthyStreak: streak}}, 3, 1)
+		if streak < 3 && len(got) != 0 {
+			t.Fatalf("edge added after only %d healthy observations: %+v", streak, got)
+		}
+	}
+	got := PlanDNS([]DNSCandidate{{ID: id, HealthyStreak: 3}}, 3, 1)
+	if len(got) != 1 || !got[0].Add || got[0].EdgeID != id {
+		t.Fatalf("edge not added after hysteresis threshold: %+v", got)
 	}
 }
 
