@@ -1,5 +1,15 @@
 # Benchmark
 
+## P9c ClickHouse batch — WSL diagnostic (2026-11-29)
+
+User-supplied WSL/Linux amd64 run against ClickHouse **26.12.1.860**, Intel Core i5-11400H @ 2.70 GHz; command used `-benchtime=5x -benchmem` through `BenchmarkClickHouseWriteBatchIntegration`:
+
+| Benchmark | ns/op | MB/s | B/op | allocs/op |
+| --- | ---: | ---: | ---: | ---: |
+| `BenchmarkClickHouseWriteBatchIntegration-12` | 61,932,451 | 8.72 | 1,158,520 | 4,149 |
+
+This is a real measurement, but the WSL transcript shows the branch switch to `phase-9c` failed and remained at `af09e91`; treat it as a diagnostic, not a verified P9c commit baseline. The GitHub ClickHouse job also exposed a cleanup assertion issue: ClickHouse serialized the zero count as JSON string `"0"`; the test parser has since been corrected to accept both quoted and numeric counts. Re-run against the pinned CI ClickHouse image before adopting a baseline.
+
 ## Gate G microbenchmarks — 2026-11-24
 
 Measured in WSL Ubuntu/Linux amd64, Go 1.26.11, Intel Core i5-11400H @ 2.70 GHz, GOMAXPROCS=12, `-benchtime=1000x -benchmem`:

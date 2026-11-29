@@ -143,8 +143,14 @@ func newIsolatedClickHouseClient(tb testing.TB) ClickHouseHTTP {
 			tb.Errorf("parse ClickHouse cleanup result: %v", err)
 			return
 		}
-		if string(actual.Count) != "0" {
-			tb.Errorf("isolated ClickHouse test database %s still exists (count=%s)", database, actual.Count)
+		countText := strings.Trim(string(actual.Count), `"`)
+		count, parseErr := strconv.ParseUint(countText, 10, 64)
+		if parseErr != nil {
+			tb.Errorf("parse ClickHouse cleanup count %s: %v", actual.Count, parseErr)
+			return
+		}
+		if count != 0 {
+			tb.Errorf("isolated ClickHouse test database %s still exists (count=%d)", database, count)
 		}
 	})
 	basedir := filepath.Clean("../../clickhouse/schema.sql")
