@@ -1,12 +1,20 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-matches=$(grep -REn --include='*.go' --exclude='*_test.go' \
-  'fmt\.Sprintf\([^\n]*(SELECT|INSERT|UPDATE|DELETE|EXECUTE)|["`][^\n]*(SELECT|INSERT|UPDATE|DELETE|EXECUTE)[^\n]*["`][[:space:]]*\+' \
-  controlplane/internal || true)
-if [[ -n "$matches" ]]; then
-  printf '%s\n' "$matches" >&2
-  echo 'controlplane SQL must be static and parameterized; dynamic SQL is forbidden' >&2
-  exit 1
+tmp_binary="$(mktemp)"
+trap 'rm -f "$tmp_binary"' EXIT
+
+if ! go build -o "$tmp_binary" ./scripts/sqlguard; then
+  echo 'SQL guard tool error: analyzer failed to build' >&2
+  exit 2
 fi
-echo 'controlplane SQL concatenation check passed'
+
+set +e
+"$tmp_binary"
+status=$?
+set -e
+case "$status" in
+  0) exit 0 ;;
+  1) exit 1 ;;
+  *) echo "SQL guard tool error: analyzer exited with status $status" >&2; exit 2 ;;
+esac

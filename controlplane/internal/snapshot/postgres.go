@@ -62,17 +62,16 @@ func (p PostgresRepository) LoadRegion(ctx context.Context, region string) ([]Ca
 	rows.Close()
 	out := make([]Candidate, 0, len(bases))
 	for _, row := range bases {
-		savepoint := "snapshot_site_" + strconv.Itoa(len(out))
-		if _, err = tx.Exec(ctx, "SAVEPOINT "+savepoint); err != nil {
+		if _, err = tx.Exec(ctx, "SAVEPOINT snapshot_site"); err != nil {
 			return nil, err
 		}
 		site, siteErr := p.loadSite(ctx, tx, row.id, row.tenant, row.status, row.failMode, row.plan, row.entitlementJSON, row.wafMode, row.sensitivity, row.bodyKB, row.exclusions)
 		if siteErr != nil {
-			if _, err = tx.Exec(ctx, "ROLLBACK TO SAVEPOINT "+savepoint); err != nil {
+			if _, err = tx.Exec(ctx, "ROLLBACK TO SAVEPOINT snapshot_site"); err != nil {
 				return nil, err
 			}
 		}
-		if _, err = tx.Exec(ctx, "RELEASE SAVEPOINT "+savepoint); err != nil {
+		if _, err = tx.Exec(ctx, "RELEASE SAVEPOINT snapshot_site"); err != nil {
 			return nil, err
 		}
 		out = append(out, Candidate{Site: site, ManagedRuleset: row.ruleset, Err: siteErr})
@@ -408,7 +407,9 @@ func (p PostgresRepository) DispatchOutbox(ctx context.Context, publish func([]b
 		return 0, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	rows, err := tx.Query(ctx, `SELECT id,payload::text FROM public.config_change_outbox WHERE published_at IS NULL ORDER BY created_at,id LIMIT 100 FOR UPDATE SKIP LOCKED`)
+	rows, err := tx.Query(ctx, `SELECT id,payload::text FROM public.config_change_outbox
+WHERE published_at IS NULL AND dead_lettered_at IS NULL AND available_at<=now()
+ORDER BY available_at,created_at,id LIMIT 100 FOR UPDATE SKIP LOCKED`)
 	if err != nil {
 		return 0, err
 	}
@@ -432,7 +433,14 @@ func (p PostgresRepository) DispatchOutbox(ctx context.Context, publish func([]b
 	rows.Close()
 	for _, item := range batch {
 		if err = publish(item.payload); err != nil {
-			_, updateErr := tx.Exec(ctx, `UPDATE public.config_change_outbox SET attempts=attempts+1,updated_at=now() WHERE id=$1`, item.id)
+			_, updateErr := tx.Exec(ctx, `UPDATE public.config_change_outbox
+SET attempts=attempts+1,
+    last_error=left($2,1000),
+    dead_lettered_at=CASE WHEN attempts+1>=8 THEN now() ELSE NULL END,
+    available_at=CASE WHEN attempts+1>=8 THEN available_at
+      ELSE now()+LEAST(interval '1 hour', interval '5 seconds'*power(2,LEAST(attempts,10))) END,
+    updated_at=now()
+WHERE id=$1`, item.id, err.Error())
 			if updateErr != nil {
 				return 0, fmt.Errorf("publish config outbox event: %w (record attempt: %v)", err, updateErr)
 			}
@@ -441,7 +449,7 @@ func (p PostgresRepository) DispatchOutbox(ctx context.Context, publish func([]b
 			}
 			return 0, err
 		}
-		if _, err = tx.Exec(ctx, `UPDATE public.config_change_outbox SET published_at=now(),attempts=attempts+1,updated_at=now() WHERE id=$1`, item.id); err != nil {
+		if _, err = tx.Exec(ctx, `UPDATE public.config_change_outbox SET published_at=now(),attempts=attempts+1,last_error=NULL,updated_at=now() WHERE id=$1`, item.id); err != nil {
 			return 0, err
 		}
 	}

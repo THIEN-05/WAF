@@ -19,6 +19,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -89,6 +90,7 @@ type integrationCleanup struct {
 	regions []string
 	issuers []string
 	roles   []cleanupRole
+	plans   []uuid.UUID
 }
 
 type cleanupStatement struct {
@@ -114,6 +116,7 @@ func (c *integrationCleanup) issuer(issuer string) { c.issuers = append(c.issuer
 func (c *integrationCleanup) role(name, group string) {
 	c.roles = append(c.roles, cleanupRole{name: name, group: group})
 }
+func (c *integrationCleanup) plan(id uuid.UUID) { c.plans = append(c.plans, id) }
 func (c *integrationCleanup) run() {
 	c.runWithRolesAndPool(true, nil)
 }
@@ -152,7 +155,7 @@ func (c *integrationCleanup) runWithRolesAndPool(includeRoles bool, execPool *pg
 			cleanupErrors = append(cleanupErrors, fmt.Errorf("cleanup lookup by test email %q: %w", email, err))
 		}
 	}
-	if len(users) == 0 && len(tenants) == 0 && len(c.edges) == 0 && len(c.regions) == 0 && len(c.issuers) == 0 && len(c.roles) == 0 {
+	if len(users) == 0 && len(tenants) == 0 && len(c.edges) == 0 && len(c.regions) == 0 && len(c.issuers) == 0 && len(c.roles) == 0 && len(c.plans) == 0 {
 		if len(cleanupErrors) > 0 {
 			c.t.Errorf("integration fixture cleanup errors: %v", errors.Join(cleanupErrors...))
 		}
@@ -172,7 +175,7 @@ func (c *integrationCleanup) runWithRolesAndPool(includeRoles bool, execPool *pg
 	if !includeRoles {
 		roles = nil
 	}
-	statements := fixtureCleanupStatements(tenants, users, roles, cleanupFixtureKeys{edgeIDs: c.edges, regions: c.regions, issuers: c.issuers})
+	statements := fixtureCleanupStatements(tenants, users, roles, cleanupFixtureKeys{edgeIDs: c.edges, regions: c.regions, issuers: c.issuers, planIDs: c.plans})
 	for i, stmt := range statements {
 		sp := fmt.Sprintf("fixture_cleanup_%d", i)
 		if _, err := tx.Exec(ctx, "SAVEPOINT "+sp); err != nil {
@@ -201,6 +204,7 @@ type cleanupFixtureKeys struct {
 	edgeIDs []uuid.UUID
 	regions []string
 	issuers []string
+	planIDs []uuid.UUID
 }
 
 func fixtureCleanupStatements(tenants, users []uuid.UUID, roles []cleanupRole, keys ...cleanupFixtureKeys) []cleanupStatement {
@@ -243,6 +247,7 @@ func fixtureCleanupStatements(tenants, users []uuid.UUID, roles []cleanupRole, k
 		{`DELETE FROM public.audit_logs WHERE tenant_id=ANY($1::uuid[]) OR actor_id=ANY($2::uuid[])`, []any{tenants, users}},
 		{`DELETE FROM public.organizations WHERE tenant_id=ANY($1::uuid[])`, []any{tenants}},
 		{`DELETE FROM public.users WHERE id=ANY($1::uuid[])`, []any{users}},
+		{`DELETE FROM public.plans WHERE id=ANY($1::uuid[])`, []any{fixture.planIDs}},
 	}
 	for _, role := range roles {
 		ident := pgx.Identifier{role.name}.Sanitize()
@@ -977,7 +982,7 @@ func TestPostgresRLSAndAuthRedisIntegration(t *testing.T) {
 	if _, err = pool.Exec(ctx, `UPDATE users SET status='active',email_verified_at=coalesce(email_verified_at,now()) WHERE id=$1`, userID); err != nil {
 		t.Fatal(err)
 	}
-	secret, _, err := svc.CreateTOTP(ctx, userID)
+	secret, recoveryCodes, err := svc.CreateTOTP(ctx, userID)
 	if err != nil {
 		t.Fatalf("create TOTP: %v", err)
 	}
@@ -1000,7 +1005,7 @@ func TestPostgresRLSAndAuthRedisIntegration(t *testing.T) {
 		t.Fatal("TOTP accepted beyond one-step skew")
 	}
 	// A newly configured secret gives the enable flow an unused current-step code.
-	secret, _, err = svc.CreateTOTP(ctx, userID)
+	secret, recoveryCodes, err = svc.CreateTOTP(ctx, userID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1014,10 +1019,28 @@ func TestPostgresRLSAndAuthRedisIntegration(t *testing.T) {
 	if svc.VerifyTOTP(ctx, userID, currentCode) {
 		t.Fatal("TOTP replay accepted")
 	}
+	var recoverySuccesses atomic.Int32
+	startRecovery := make(chan struct{})
+	var recoveryWG sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		recoveryWG.Add(1)
+		go func() {
+			defer recoveryWG.Done()
+			<-startRecovery
+			if svc.ConsumeRecoveryCode(ctx, userID, recoveryCodes[0]) {
+				recoverySuccesses.Add(1)
+			}
+		}()
+	}
+	close(startRecovery)
+	recoveryWG.Wait()
+	if got := recoverySuccesses.Load(); got != 1 {
+		t.Fatalf("concurrent recovery-code reuse succeeded %d times, want exactly once", got)
+	}
 	missingEmail := "absent-" + uuid.NewString() + "@example.test"
 	cleanup.email(missingEmail)
 	for i := 0; i < 11; i++ {
-		_, loginErr := svc.Login(ctx, missingEmail, "bad", "integration", "127.0.0.1", "", "")
+		_, loginErr := svc.Login(ctx, missingEmail, "bad", "integration", "127.0.0.2", "", "")
 		if loginErr == nil {
 			t.Fatal("unknown account login succeeded")
 		}
@@ -1131,6 +1154,9 @@ func TestAuthCredentialIsolationAndDefinerHardening(t *testing.T) {
 	if err = admin.QueryRow(ctx, `SELECT id FROM public.refresh_tokens WHERE token_hash=$1`, hashForTest(sessionB.RefreshToken)).Scan(&sessionBID); err != nil {
 		t.Fatal(err)
 	}
+	if _, err = admin.Exec(ctx, `UPDATE public.subscriptions SET plan_id=(SELECT id FROM public.plans WHERE code='business') WHERE tenant_id=$1 AND status='active'`, sessionA.TenantID); err != nil {
+		t.Fatal(err)
+	}
 	issuedKey, err := (tenant.Service{Pool: app}).CreateAPIKey(ctx, sessionA.TenantID, userA, "integration", []string{"sites:read"}, nil)
 	if err != nil {
 		t.Fatalf("API key creation via restricted role: %v", err)
@@ -1142,6 +1168,32 @@ func TestAuthCredentialIsolationAndDefinerHardening(t *testing.T) {
 	}
 	if !bytes.Equal(keyHash, storedKeyHash) {
 		t.Fatal("API key plaintext was not stored as its SHA-256 hash")
+	}
+	identity, err := (tenant.Service{Pool: app}).AuthenticateAPIKey(ctx, issuedKey.Plaintext)
+	if err != nil || identity.ID != issuedKey.ID || identity.UserID != userA || identity.TenantID != sessionA.TenantID || identity.Role != tenant.Owner || len(identity.Scopes) != 1 || identity.Scopes[0] != "sites:read" {
+		t.Fatalf("API key identity=%+v err=%v", identity, err)
+	}
+	var lastUsed time.Time
+	if err = admin.QueryRow(ctx, `SELECT last_used_at FROM public.api_keys WHERE id=$1`, issuedKey.ID).Scan(&lastUsed); err != nil || lastUsed.IsZero() {
+		t.Fatalf("API key last_used_at=%v err=%v", lastUsed, err)
+	}
+	if _, err = admin.Exec(ctx, `UPDATE public.api_keys SET expires_at=now()-interval '1 second' WHERE id=$1`, issuedKey.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = (tenant.Service{Pool: app}).AuthenticateAPIKey(ctx, issuedKey.Plaintext); !errors.Is(err, tenant.ErrForbidden) {
+		t.Fatalf("expired API key still authenticated: %v", err)
+	}
+	if _, err = admin.Exec(ctx, `UPDATE public.api_keys SET expires_at=NULL WHERE id=$1`, issuedKey.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = (tenant.Service{Pool: app}).CreateAPIKey(ctx, sessionB.TenantID, userB, "free-forbidden", []string{"sites:read"}, nil); !errors.Is(err, tenant.ErrForbidden) {
+		t.Fatalf("Free entitlement allowed API key creation: %v", err)
+	}
+	if err = (tenant.Service{Pool: app}).RevokeAPIKey(ctx, sessionA.TenantID, userA, issuedKey.ID); err != nil {
+		t.Fatalf("revoke API key: %v", err)
+	}
+	if _, err = (tenant.Service{Pool: app}).AuthenticateAPIKey(ctx, issuedKey.Plaintext); !errors.Is(err, tenant.ErrForbidden) {
+		t.Fatalf("revoked API key still authenticated: %v", err)
 	}
 	if err = svc.RequestPasswordReset(ctx, emailB); err != nil {
 		t.Fatal(err)
@@ -1468,6 +1520,7 @@ func TestRefreshCreationRequiresBoundIdentityAndDefinerInventory(t *testing.T) {
 		"auth_consume_recovery_code":      "app.user_id + recovery hash; consumes own code",
 		"audit_auth_mutation":             "trigger-only; derives subject from changed row and emits secret-free audit",
 		"tenant_create_api_key":           "session tenant/user + owner/admin membership; allowlisted scopes only",
+		"tenant_authenticate_api_key":     "API key hash possession; active creator membership + Business entitlement; returns minimal identity/scopes and updates last_used_at",
 		"tenant_create_invitation":        "session tenant/user + owner/admin membership; cannot invite owner",
 		"tenant_accept_invitation":        "app.user_id + matching user email + invitation hash; inserts own membership",
 		"tenant_list_members":             "app.user_id membership in app.tenant_id; narrow member metadata",
@@ -1617,6 +1670,10 @@ func TestAuthFlowsAndConcurrentRefreshRotation(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		parallelSession, err := svc.Login(ctx, email, "correct horse battery staple", "test", "192.0.2.43", "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
 		if err = svc.Logout(ctx, login.RefreshToken); err != nil {
 			t.Fatal(err)
 		}
@@ -1636,6 +1693,9 @@ func TestAuthFlowsAndConcurrentRefreshRotation(t *testing.T) {
 		}
 		if err = svc.ResetPassword(ctx, reset, "new correct horse battery staple"); err != nil {
 			t.Fatal(err)
+		}
+		if _, err = svc.Refresh(ctx, parallelSession.RefreshToken); err == nil {
+			t.Fatal("password reset did not revoke every outstanding session")
 		}
 		if err = svc.ResetPassword(ctx, reset, "another new secure password"); err == nil {
 			t.Fatal("password reset token was reusable")
@@ -1681,6 +1741,52 @@ func TestAuthFlowsAndConcurrentRefreshRotation(t *testing.T) {
 			t.Fatalf("same refresh token had %d successful rotations, want exactly 1", ok)
 		}
 	})
+}
+
+func TestLoginTemporaryAccountAndIPRateLimitsIntegration(t *testing.T) {
+	ctx, admin, rc := integrationDeps(t)
+	cleanup := cleanupForTest(t, admin, rc)
+	app := apiRolePool(t, ctx, admin, os.Getenv("DATABASE_URL"), cleanup)
+	mail := &captureMailer{messages: make(chan capturedMail, 4)}
+	svc := newAuthService(t, app, rc, mail)
+	email := "login-limit-" + uuid.NewString() + "@example.test"
+	cleanup.email(email)
+	if err := svc.Register(ctx, email, "correct horse battery staple"); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.VerifyEmail(ctx, receivedToken(t, mail, "Verification token: ")); err != nil {
+		t.Fatal(err)
+	}
+	accountHash := sha256.Sum256([]byte(email))
+	accountKey := "cp:auth:lock:account:" + hex.EncodeToString(accountHash[:])
+	ip := "192.0.2.247"
+	ipHash := sha256.Sum256([]byte(ip))
+	ipKey := "cp:auth:lock:ip:" + hex.EncodeToString(ipHash[:])
+	t.Cleanup(func() { _ = rc.Del(context.Background(), accountKey, ipKey).Err() })
+	if _, err := svc.Login(ctx, email, "correct horse battery staple", "integration", ip, "", ""); err != nil {
+		t.Fatalf("valid login before failures: %v", err)
+	}
+	if count, err := rc.Exists(ctx, accountKey, ipKey).Result(); err != nil || count != 0 {
+		t.Fatalf("successful login consumed failure budget: keys=%d err=%v", count, err)
+	}
+
+	for attempt := 0; attempt < 10; attempt++ {
+		if _, err := svc.Login(ctx, email, "incorrect password", "integration", "192.0.2.248", "", ""); !errors.Is(err, auth.ErrCredentials) {
+			t.Fatalf("wrong-password attempt %d error=%v, want generic credentials error", attempt+1, err)
+		}
+	}
+	if _, err := svc.Login(ctx, email, "correct horse battery staple", "integration", "192.0.2.248", "", ""); !errors.Is(err, auth.ErrCredentials) {
+		t.Fatalf("correct password bypassed temporary account lock: %v", err)
+	}
+	if err := rc.Del(ctx, accountKey).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := rc.Set(ctx, ipKey, 50, 15*time.Minute).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Login(ctx, email, "correct horse battery staple", "integration", ip, "", ""); !errors.Is(err, auth.ErrCredentials) {
+		t.Fatalf("valid password bypassed IP rate limit: %v", err)
+	}
 }
 
 type siteFakeDNS struct {

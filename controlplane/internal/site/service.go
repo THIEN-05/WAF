@@ -352,6 +352,13 @@ func (s Service) AddOrigin(ctx context.Context, tenantID, actor, siteID uuid.UUI
 		if e := tx.QueryRow(ctx, `SELECT role FROM memberships WHERE tenant_id=$1 AND user_id=$2`, tenantID, actor).Scan(&role); e != nil || !tenant.Can(role, tenant.AddSite, tenant.Resource{TenantID: tenantID.String()}) {
 			return tenant.ErrForbidden
 		}
+		var exists bool
+		if e := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM sites WHERE id=$1 AND tenant_id=$2 AND deleted_at IS NULL)`, siteID, tenantID).Scan(&exists); e != nil {
+			return e
+		}
+		if !exists {
+			return ErrSiteNotFound
+		}
 		return nil
 	}); err != nil {
 		return uuid.Nil, err

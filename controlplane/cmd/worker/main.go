@@ -27,8 +27,11 @@ import (
 	"github.com/example/wafplatform/controlplane/internal/platform/db"
 	platformnats "github.com/example/wafplatform/controlplane/internal/platform/nats"
 	"github.com/example/wafplatform/controlplane/internal/platform/secret"
+	"github.com/example/wafplatform/controlplane/internal/site"
 	"github.com/example/wafplatform/controlplane/internal/snapshot"
+	"github.com/example/wafplatform/pkg/netguard"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func main() {
@@ -139,6 +142,8 @@ func run() error {
 			log.Printf("snapshot event loop stopped: %q", err.Error())
 		}
 	}()
+	go runDomainVerification(ctx, site.Service{Pool: pool.Pool}, systemDNS{})
+	go runOriginProbes(ctx, pool.Pool, netguard.New(nil, nil), configuredSelfIPs(os.Getenv("ORIGIN_PROBE_SELF_IPS")))
 
 	certFile, keyFile, clientCAPath := os.Getenv("WORKER_TLS_CERT_FILE"), os.Getenv("WORKER_TLS_KEY_FILE"), os.Getenv("EDGE_CLIENT_CA_FILE")
 	if certFile == "" || keyFile == "" {
@@ -314,6 +319,103 @@ func run() error {
 		return ctx.Err()
 	}
 	return err
+}
+
+type systemDNS struct{}
+
+func (systemDNS) LookupTXT(ctx context.Context, name string) ([]string, error) {
+	return net.DefaultResolver.LookupTXT(ctx, name)
+}
+
+func (systemDNS) LookupCNAME(ctx context.Context, name string) (string, error) {
+	return net.DefaultResolver.LookupCNAME(ctx, name)
+}
+
+func runDomainVerification(ctx context.Context, service site.Service, resolver site.DNS) {
+	ticker := time.NewTicker(time.Minute)
+	defer ticker.Stop()
+	run := func() {
+		jobCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		defer cancel()
+		verified, err := service.VerifyDueDomains(jobCtx, resolver, time.Now(), 100)
+		if err != nil {
+			log.Printf("domain verification worker failed: %q", err.Error())
+			return
+		}
+		if verified > 0 {
+			log.Printf("domain verification worker completed: verified=%d", verified)
+		}
+	}
+	run()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			run()
+		}
+	}
+}
+
+func runOriginProbes(ctx context.Context, pool *pgxpool.Pool, resolver netguard.Guard, selfIPs []net.IP) {
+	ticker := time.NewTicker(5 * time.Minute)
+	defer ticker.Stop()
+	run := func() {
+		jobCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		rows, err := pool.Query(jobCtx, `SELECT o.id::text,o.tenant_id::text,o.site_id::text,o.url
+FROM public.origins o JOIN public.sites s ON s.id=o.site_id AND s.tenant_id=o.tenant_id
+WHERE s.deleted_at IS NULL AND s.status='active' ORDER BY o.id LIMIT 200`)
+		if err != nil {
+			log.Printf("origin probe job query failed")
+			return
+		}
+		type origin struct{ id, tenantID, siteID, raw string }
+		var origins []origin
+		for rows.Next() {
+			var item origin
+			if err = rows.Scan(&item.id, &item.tenantID, &item.siteID, &item.raw); err != nil {
+				rows.Close()
+				log.Printf("origin probe job scan failed")
+				return
+			}
+			origins = append(origins, item)
+		}
+		if err = rows.Err(); err != nil {
+			rows.Close()
+			log.Printf("origin probe job rows failed")
+			return
+		}
+		rows.Close()
+		for _, item := range origins {
+			probeCtx, probeCancel := context.WithTimeout(jobCtx, 4*time.Second)
+			probeErr := site.ProbeOrigin(probeCtx, item.raw, resolver.Resolver, selfIPs, 3*time.Second)
+			probeCancel()
+			if probeErr != nil {
+				// Do not log the configured URL; it may contain sensitive path/query data.
+				log.Printf("origin probe failed: origin_id=%q tenant_id=%q site_id=%q reason=%q", item.id, item.tenantID, item.siteID, probeErr.Error())
+			}
+		}
+	}
+	run()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			run()
+		}
+	}
+}
+
+func configuredSelfIPs(raw string) []net.IP {
+	var result []net.IP
+	for _, item := range strings.Split(raw, ",") {
+		if ip := net.ParseIP(strings.TrimSpace(item)); ip != nil {
+			result = append(result, ip)
+		}
+	}
+	return result
 }
 
 func validateWorkerBind(addr string, allowNetwork bool) error {

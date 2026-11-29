@@ -1,0 +1,29 @@
+-- +goose Up
+CREATE FUNCTION public.tenant_authenticate_api_key(p_hash bytea)
+RETURNS TABLE(key_id uuid, tenant_id uuid, user_id uuid, role text, scopes text[])
+LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+  UPDATE public.api_keys AS k
+     SET last_used_at=pg_catalog.now(), updated_at=pg_catalog.now()
+    FROM public.memberships AS m
+    JOIN public.users AS u ON u.id=m.user_id AND u.status='active'
+   WHERE k.key_hash=p_hash
+     AND k.revoked_at IS NULL
+     AND (k.expires_at IS NULL OR k.expires_at>pg_catalog.now())
+     AND m.tenant_id=k.tenant_id
+     AND m.user_id=k.created_by
+     AND EXISTS (
+       SELECT 1 FROM public.subscriptions AS s
+       JOIN public.plans AS p ON p.id=s.plan_id
+        WHERE s.tenant_id=k.tenant_id AND s.status='active'
+          AND p.entitlements->'features'->>'api_access'='true'
+     )
+  RETURNING k.id,k.tenant_id,k.created_by,m.role,k.scopes
+$$;
+
+ALTER FUNCTION public.tenant_authenticate_api_key(bytea) OWNER TO waf_worker;
+REVOKE ALL ON FUNCTION public.tenant_authenticate_api_key(bytea) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.tenant_authenticate_api_key(bytea) TO waf_api;
+
+-- +goose Down
+REVOKE EXECUTE ON FUNCTION public.tenant_authenticate_api_key(bytea) FROM waf_api;
+DROP FUNCTION public.tenant_authenticate_api_key(bytea);

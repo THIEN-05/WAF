@@ -1,0 +1,2 @@
+# Entries use path|function|reason. No dynamic SQL construction exemptions are approved.
+controlplane/internal/api/analytics.go|siteAnalytics|Calls AnalyticsService.Query with typed tenant/site/view arguments; it is not a SQL client.

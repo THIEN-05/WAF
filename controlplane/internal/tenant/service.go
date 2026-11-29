@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/example/wafplatform/controlplane/internal/entitlement"
 	"github.com/example/wafplatform/controlplane/internal/platform/db"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -106,10 +107,15 @@ type APIKey struct {
 }
 
 func (s Service) CreateAPIKey(ctx context.Context, tenantID, actor uuid.UUID, name string, scopes []string, expiresAt *time.Time) (APIKey, error) {
-	for _, scope := range scopes {
-		if scope != "sites:read" && scope != "rules:write" && scope != "analytics:read" {
-			return APIKey{}, ErrForbidden
-		}
+	if len(scopes) == 0 {
+		return APIKey{}, ErrForbidden
+	}
+	plan, err := (entitlement.Service{Pool: s.Pool}).Get(ctx, tenantID)
+	if err != nil {
+		return APIKey{}, err
+	}
+	if enabled, _ := plan.Features["api_access"].(bool); !enabled {
+		return APIKey{}, ErrForbidden
 	}
 	raw := make([]byte, 32)
 	if _, err := rand.Read(raw); err != nil {
@@ -130,10 +136,41 @@ func (s Service) CreateAPIKey(ctx context.Context, tenantID, actor uuid.UUID, na
 		if e != nil || !Can(actorRole, ManageAPIKeys, Resource{TenantID: tenantID.String()}) {
 			return ErrForbidden
 		}
+		for _, scope := range scopes {
+			allowed := scope == "sites:read" || scope == "analytics:read" || (scope == "rules:write" && actorRole == Owner)
+			if !allowed {
+				return ErrForbidden
+			}
+		}
 		_, e = tx.Exec(ctx, `SELECT public.tenant_create_api_key($1,$2,$3,$4,$5,$6,$7,$8)`, id, tenantID, name, hash[:], scopes, actor, auditID, expiresAt)
 		return e
 	})
-	return APIKey{ID: id, Plaintext: plain}, err
+	if err != nil {
+		return APIKey{}, err
+	}
+	return APIKey{ID: id, Plaintext: plain}, nil
+}
+
+type APIKeyIdentity struct {
+	ID           uuid.UUID
+	TenantID     uuid.UUID
+	UserID       uuid.UUID
+	Role         Role
+	Scopes       []string
+	RequestLimit int64
+}
+
+func (s Service) AuthenticateAPIKey(ctx context.Context, plaintext string) (APIKeyIdentity, error) {
+	if !strings.HasPrefix(plaintext, "waf_") || len(plaintext) < 40 {
+		return APIKeyIdentity{}, ErrForbidden
+	}
+	hash := sha256.Sum256([]byte(plaintext))
+	var identity APIKeyIdentity
+	err := s.Pool.QueryRow(ctx, `SELECT key_id,tenant_id,user_id,role,scopes,request_limit FROM public.tenant_authenticate_api_key($1)`, hash[:]).Scan(&identity.ID, &identity.TenantID, &identity.UserID, &identity.Role, &identity.Scopes, &identity.RequestLimit)
+	if err != nil {
+		return APIKeyIdentity{}, ErrForbidden
+	}
+	return identity, nil
 }
 
 type Member struct {

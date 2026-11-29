@@ -33,6 +33,12 @@ import (
 var ErrCredentials = errors.New("invalid credentials")
 var ErrToken = errors.New("invalid token")
 var ErrLocked = errors.New("account temporarily locked")
+var ErrSessionNotFound = errors.New("session not found")
+
+const (
+	AccessTokenIssuer   = "waf-control-plane"
+	AccessTokenAudience = "waf-api"
+)
 
 type Mailer interface {
 	Send(context.Context, string, string, string) error
@@ -180,17 +186,40 @@ func (s Service) VerifyEmail(ctx context.Context, token string) error {
 }
 
 func (s Service) Login(ctx context.Context, email, password, ua, ip, totpCode, recoveryCode string) (Tokens, error) {
+	started := time.Now()
+	defer padAuthResponse(started)
 	email = strings.ToLower(strings.TrimSpace(email))
 	keyHash := sha256.Sum256([]byte(email))
-	lockKey := "cp:auth:lock:" + hex.EncodeToString(keyHash[:])
+	accountKey := "cp:auth:lock:account:" + hex.EncodeToString(keyHash[:])
+	lockKey := accountKey
+	var ipKey string
 	if s.Redis != nil {
-		v, err := s.Redis.Eval(ctx, `local n=redis.call('INCR',KEYS[1]); if n==1 then redis.call('PEXPIRE',KEYS[1],ARGV[1]) end; return n`, []string{lockKey}, (15 * time.Minute).Milliseconds()).Int64()
+		if ip != "" {
+			ipHash := sha256.Sum256([]byte(ip))
+			ipKey = "cp:auth:lock:ip:" + hex.EncodeToString(ipHash[:])
+		}
+		keys := []string{accountKey}
+		if ipKey != "" {
+			keys = append(keys, ipKey)
+		}
+		v, err := s.Redis.Eval(ctx, `local a=tonumber(redis.call('GET',KEYS[1]) or '0'); if a>=tonumber(ARGV[1]) then return 1 end; if #KEYS>1 then local i=tonumber(redis.call('GET',KEYS[2]) or '0'); if i>=tonumber(ARGV[2]) then return 1 end end; return 0`, keys, 10, 50).Int64()
 		if err != nil {
 			return Tokens{}, ErrLocked
 		}
-		if v > 10 {
+		if v != 0 {
 			return Tokens{}, ErrCredentials
 		}
+	}
+	recordFailure := func() error {
+		if s.Redis == nil {
+			return nil
+		}
+		keys := []string{accountKey}
+		if ipKey != "" {
+			keys = append(keys, ipKey)
+		}
+		_, err := s.Redis.Eval(ctx, `for i=1,#KEYS do local n=redis.call('INCR',KEYS[i]); if n==1 then redis.call('PEXPIRE',KEYS[i],ARGV[1]) end end; return 1`, keys, (15 * time.Minute).Milliseconds()).Result()
+		return err
 	}
 	var userID, tenantID uuid.UUID
 	var stored, status string
@@ -199,10 +228,16 @@ func (s Service) Login(ctx context.Context, email, password, ua, ip, totpCode, r
 	err := s.Pool.QueryRow(ctx, `SELECT user_id,password_hash,status,default_tenant_id,totp_secret_enc,totp_enabled_at FROM public.auth_login_material($1)`, email).Scan(&userID, &stored, &status, &tenantID, &encrypted, &totpEnabled)
 	if err != nil {
 		_ = verifyPassword(dummyPasswordHash, password)
+		if recordErr := recordFailure(); recordErr != nil {
+			return Tokens{}, ErrLocked
+		}
 		return Tokens{}, ErrCredentials
 	}
 	passwordValid := verifyPassword(stored, password)
 	if status != "active" || !passwordValid {
+		if recordErr := recordFailure(); recordErr != nil {
+			return Tokens{}, ErrLocked
+		}
 		return Tokens{}, ErrCredentials
 	}
 	var role string
@@ -210,6 +245,9 @@ func (s Service) Login(ctx context.Context, email, password, ua, ip, totpCode, r
 		return tx.QueryRow(ctx, `SELECT role FROM memberships WHERE tenant_id=$1 AND user_id=$2`, tenantID, userID).Scan(&role)
 	})
 	if err != nil {
+		if recordErr := recordFailure(); recordErr != nil {
+			return Tokens{}, ErrLocked
+		}
 		return Tokens{}, ErrCredentials
 	}
 	if totpEnabled != nil {
@@ -218,6 +256,9 @@ func (s Service) Login(ctx context.Context, email, password, ua, ip, totpCode, r
 			valid = s.ConsumeRecoveryCode(ctx, userID, recoveryCode)
 		}
 		if !valid {
+			if recordErr := recordFailure(); recordErr != nil {
+				return Tokens{}, ErrLocked
+			}
 			return Tokens{}, ErrCredentials
 		}
 	}
@@ -289,8 +330,14 @@ func (s Service) Logout(ctx context.Context, token string) error {
 }
 func (s Service) RevokeSession(ctx context.Context, userID, sessionID uuid.UUID) error {
 	return db.WithUserTx(ctx, s.Pool, userID, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, `UPDATE refresh_tokens SET revoked_at=pg_catalog.now(),updated_at=pg_catalog.now() WHERE id=$1 AND revoked_at IS NULL`, sessionID)
-		return err
+		tag, err := tx.Exec(ctx, `UPDATE refresh_tokens SET revoked_at=pg_catalog.now(),updated_at=pg_catalog.now() WHERE id=$1 AND revoked_at IS NULL`, sessionID)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() != 1 {
+			return ErrSessionNotFound
+		}
+		return nil
 	})
 }
 func (s Service) ListSessions(ctx context.Context, userID uuid.UUID) ([]Session, error) {
@@ -465,7 +512,11 @@ func (s Service) issueAccess(user, tenant uuid.UUID, role string) (string, error
 		return "", fmt.Errorf("Ed25519 signing key is not configured")
 	}
 	now := s.now()
-	claims := jwt.MapClaims{"sub": user.String(), "tenant_id": tenant.String(), "role": role, "iat": now.Unix(), "exp": now.Add(15 * time.Minute).Unix()}
+	claims := jwt.MapClaims{
+		"sub": user.String(), "tenant_id": tenant.String(), "role": role,
+		"iss": AccessTokenIssuer, "aud": AccessTokenAudience,
+		"iat": now.Unix(), "exp": now.Add(15 * time.Minute).Unix(),
+	}
 	t := jwt.NewWithClaims(jwt.SigningMethodEdDSA, claims)
 	if s.JWTKeyID != "" {
 		t.Header["kid"] = s.JWTKeyID

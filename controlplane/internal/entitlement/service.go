@@ -28,10 +28,10 @@ func Seed(ctx context.Context, pool *pgxpool.Pool) error {
 		code         string
 		entitlements string
 	}{
-		{"free", `{"version":1,"limits":{"sites":1,"custom_rules":3,"rate_limit_policies":1,"waf_body_kb":8,"log_retention_days":1},"features":{"waf_managed":"basic","bot":"none","geo_block":false,"asn_block":false,"cache":false,"api_access":false,"siem_export":false},"log_sample_rate":0.01}`},
-		{"pro", `{"version":1,"limits":{"sites":5,"custom_rules":20,"rate_limit_policies":5,"waf_body_kb":64,"log_retention_days":7},"features":{"waf_managed":"full","bot":"js_challenge","geo_block":true,"asn_block":false,"cache":true,"api_access":false,"siem_export":false},"log_sample_rate":0.1}`},
-		{"business", `{"version":1,"limits":{"sites":-1,"custom_rules":100,"rate_limit_policies":20,"waf_body_kb":128,"log_retention_days":30},"features":{"waf_managed":"full","bot":"captcha","geo_block":true,"asn_block":true,"cache":true,"api_access":true,"siem_export":false},"log_sample_rate":0.5}`},
-		{"enterprise", `{"version":1,"limits":{"sites":-1,"custom_rules":-1,"rate_limit_policies":100,"waf_body_kb":256,"log_retention_days":90},"features":{"waf_managed":"full","bot":"custom","geo_block":true,"asn_block":true,"cache":true,"api_access":true,"siem_export":true},"log_sample_rate":1.0}`},
+		{"free", `{"version":1,"limits":{"sites":1,"custom_rules":3,"rate_limit_policies":1,"waf_body_kb":8,"log_retention_days":1,"api_requests_per_minute":0},"features":{"waf_managed":"basic","bot":"none","geo_block":false,"asn_block":false,"cache":false,"api_access":false,"siem_export":false},"log_sample_rate":0.01}`},
+		{"pro", `{"version":1,"limits":{"sites":5,"custom_rules":20,"rate_limit_policies":5,"waf_body_kb":64,"log_retention_days":7,"api_requests_per_minute":0},"features":{"waf_managed":"full","bot":"js_challenge","geo_block":true,"asn_block":false,"cache":true,"api_access":false,"siem_export":false},"log_sample_rate":0.1}`},
+		{"business", `{"version":1,"limits":{"sites":-1,"custom_rules":100,"rate_limit_policies":20,"waf_body_kb":128,"log_retention_days":30,"api_requests_per_minute":600},"features":{"waf_managed":"full","bot":"captcha","geo_block":true,"asn_block":true,"cache":true,"api_access":true,"siem_export":false},"log_sample_rate":0.5}`},
+		{"enterprise", `{"version":1,"limits":{"sites":-1,"custom_rules":-1,"rate_limit_policies":100,"waf_body_kb":256,"log_retention_days":90,"api_requests_per_minute":6000},"features":{"waf_managed":"full","bot":"custom","geo_block":true,"asn_block":true,"cache":true,"api_access":true,"siem_export":true},"log_sample_rate":1.0}`},
 	}
 	for _, r := range rows {
 		id, err := uuid.NewV7()

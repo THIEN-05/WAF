@@ -4,8 +4,31 @@
 package api
 
 import (
+	"time"
+
 	openapi_types "github.com/oapi-codegen/runtime/types"
 )
+
+// Defines values for GetSiteAnalyticsParamsView.
+const (
+	Overview   GetSiteAnalyticsParamsView = "overview"
+	Timeseries GetSiteAnalyticsParamsView = "timeseries"
+	Top        GetSiteAnalyticsParamsView = "top"
+)
+
+// Valid indicates whether the value is a known member of the GetSiteAnalyticsParamsView enum.
+func (e GetSiteAnalyticsParamsView) Valid() bool {
+	switch e {
+	case Overview:
+		return true
+	case Timeseries:
+		return true
+	case Top:
+		return true
+	default:
+		return false
+	}
+}
 
 // Defines values for CreateAPIKeyJSONBodyScopes.
 const (
@@ -85,6 +108,16 @@ type EnableTOTPJSONBody struct {
 	Code string `json:"code"`
 }
 
+// GetSiteAnalyticsParams defines parameters for GetSiteAnalytics.
+type GetSiteAnalyticsParams struct {
+	From  *time.Time `form:"from,omitempty" json:"from,omitempty"`
+	To    *time.Time `form:"to,omitempty" json:"to,omitempty"`
+	Limit *int       `form:"limit,omitempty" json:"limit,omitempty"`
+}
+
+// GetSiteAnalyticsParamsView defines parameters for GetSiteAnalytics.
+type GetSiteAnalyticsParamsView string
+
 // CreateAPIKeyJSONBody defines body for CreateAPIKey for application/json ContentType.
 type CreateAPIKeyJSONBody struct {
 	Name   string                       `json:"name"`
@@ -102,6 +135,16 @@ type InviteMemberJSONBody struct {
 
 // InviteMemberJSONBodyRole defines model for InviteMemberJSONBody.Role.
 type InviteMemberJSONBodyRole string
+
+// AddSiteDomainJSONBody defines body for AddSiteDomain for application/json ContentType.
+type AddSiteDomainJSONBody struct {
+	Hostname string `json:"hostname"`
+}
+
+// AddSiteOriginJSONBody defines body for AddSiteOrigin for application/json ContentType.
+type AddSiteOriginJSONBody struct {
+	Url string `json:"url"`
+}
 
 // LoginJSONRequestBody defines body for Login for application/json ContentType.
 type LoginJSONRequestBody = Credentials
@@ -129,3 +172,9 @@ type CreateAPIKeyJSONRequestBody CreateAPIKeyJSONBody
 
 // InviteMemberJSONRequestBody defines body for InviteMember for application/json ContentType.
 type InviteMemberJSONRequestBody InviteMemberJSONBody
+
+// AddSiteDomainJSONRequestBody defines body for AddSiteDomain for application/json ContentType.
+type AddSiteDomainJSONRequestBody AddSiteDomainJSONBody
+
+// AddSiteOriginJSONRequestBody defines body for AddSiteOrigin for application/json ContentType.
+type AddSiteOriginJSONRequestBody AddSiteOriginJSONBody
