@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -19,27 +20,7 @@ import (
 )
 
 func TestClickHouseBatchRetentionAndTenantPredicatesIntegration(t *testing.T) {
-	endpoint := os.Getenv("CLICKHOUSE_URL")
-	if endpoint == "" {
-		if os.Getenv("CLICKHOUSE_INTEGRATION_REQUIRED") == "1" {
-			t.Fatal("ClickHouse integration is required but CLICKHOUSE_URL is unset")
-		}
-		t.Skip("requires real ClickHouse; set CLICKHOUSE_URL")
-	}
-	client := ClickHouseHTTP{Endpoint: endpoint, Database: envValue("CLICKHOUSE_DATABASE", "waf"), Username: os.Getenv("CLICKHOUSE_USER"), Password: os.Getenv("CLICKHOUSE_PASSWORD")}
-	schema, err := os.ReadFile("../../clickhouse/schema.sql")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, statement := range strings.Split(string(schema), ";") {
-		statement = strings.TrimSpace(statement)
-		if statement == "" {
-			continue
-		}
-		if err = clickHouseExec(t, client, statement); err != nil {
-			t.Fatalf("create ClickHouse schema: %v", err)
-		}
-	}
+	client := newIsolatedClickHouseClient(t)
 	tenantA, tenantB, siteA := uuid.NewString(), uuid.NewString(), uuid.NewString()
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	rows := Rows{Events: []EventRow{
@@ -47,7 +28,7 @@ func TestClickHouseBatchRetentionAndTenantPredicatesIntegration(t *testing.T) {
 		{Event: wafcore.LogEvent{TS: now, SiteID: uuid.NewString(), TenantID: tenantB, EdgeID: "integration", Region: "test", ClientIP: "2001:db8::14", Method: "GET", Host: "b.example.test", Path: "/", Status: 403, Action: "block"}, RetentionDays: 30},
 	}, Stats: []wafcore.SiteStats1m{{Minute: now.Truncate(time.Minute), TenantID: tenantA, SiteID: siteA, Requests: 2}}}
 	started := time.Now()
-	if err = client.Write(context.Background(), rows); err != nil {
+	if err := client.Write(context.Background(), rows); err != nil {
 		t.Fatal(err)
 	}
 	t.Logf("clickhouse integration batch events=%d stats=%d elapsed=%s", len(rows.Events), len(rows.Stats), time.Since(started))
@@ -84,7 +65,9 @@ func clickHouseExec(t testing.TB, client ClickHouseHTTP, statement string) error
 		return err
 	}
 	query := endpoint.Query()
-	query.Set("database", client.Database)
+	if client.Database != "" {
+		query.Set("database", client.Database)
+	}
 	query.Set("query", statement)
 	endpoint.RawQuery = query.Encode()
 	req, err := http.NewRequest(http.MethodPost, endpoint.String(), nil)
@@ -110,23 +93,7 @@ func clickHouseExec(t testing.TB, client ClickHouseHTTP, statement string) error
 }
 
 func BenchmarkClickHouseWriteBatchIntegration(b *testing.B) {
-	endpoint := os.Getenv("CLICKHOUSE_URL")
-	if endpoint == "" {
-		b.Skip("requires ClickHouse; set CLICKHOUSE_URL")
-	}
-	client := ClickHouseHTTP{Endpoint: endpoint, Database: envValue("CLICKHOUSE_DATABASE", "waf"), Username: os.Getenv("CLICKHOUSE_USER"), Password: os.Getenv("CLICKHOUSE_PASSWORD")}
-	schema, err := os.ReadFile("../../clickhouse/schema.sql")
-	if err != nil {
-		b.Fatal(err)
-	}
-	for _, statement := range strings.Split(string(schema), ";") {
-		statement = strings.TrimSpace(statement)
-		if statement != "" {
-			if err = clickHouseExec(b, client, statement); err != nil {
-				b.Fatal(err)
-			}
-		}
-	}
+	client := newIsolatedClickHouseClient(b)
 	rows := Rows{Events: make([]EventRow, 1000)}
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	for i := range rows.Events {
@@ -137,10 +104,64 @@ func BenchmarkClickHouseWriteBatchIntegration(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if err = client.Write(context.Background(), rows); err != nil {
+		if err := client.Write(context.Background(), rows); err != nil {
 			b.Fatal(err)
 		}
 	}
+}
+
+func newIsolatedClickHouseClient(tb testing.TB) ClickHouseHTTP {
+	tb.Helper()
+	endpoint := strings.TrimSpace(os.Getenv("CLICKHOUSE_URL"))
+	if endpoint == "" {
+		if os.Getenv("CLICKHOUSE_INTEGRATION_REQUIRED") == "1" || os.Getenv("CP_INTEGRATION_REQUIRED") == "1" {
+			tb.Fatal("ClickHouse integration is required but CLICKHOUSE_URL is unset")
+		}
+		tb.Skip("requires real ClickHouse; set CLICKHOUSE_URL")
+	}
+	admin := ClickHouseHTTP{Endpoint: endpoint, Username: os.Getenv("CLICKHOUSE_USER"), Password: os.Getenv("CLICKHOUSE_PASSWORD")}
+	database := "waf_it_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	if err := clickHouseExec(tb, admin, "CREATE DATABASE "+database); err != nil {
+		tb.Fatalf("create isolated ClickHouse test database: %v", err)
+	}
+	client := admin
+	client.Database = database
+	tb.Cleanup(func() {
+		if err := clickHouseExec(tb, admin, "DROP DATABASE IF EXISTS "+database); err != nil {
+			tb.Errorf("drop isolated ClickHouse test database %s: %v", database, err)
+			return
+		}
+		result, err := admin.query(context.Background(), `SELECT count() count FROM system.databases WHERE name={name:String}`, url.Values{"param_name": {database}})
+		if err != nil {
+			tb.Errorf("verify isolated ClickHouse test database cleanup: %v", err)
+			return
+		}
+		var actual struct {
+			Count json.RawMessage `json:"count"`
+		}
+		if err = json.Unmarshal(result, &actual); err != nil {
+			tb.Errorf("parse ClickHouse cleanup result: %v", err)
+			return
+		}
+		if string(actual.Count) != "0" {
+			tb.Errorf("isolated ClickHouse test database %s still exists (count=%s)", database, actual.Count)
+		}
+	})
+	basedir := filepath.Clean("../../clickhouse/schema.sql")
+	schema, err := os.ReadFile(basedir)
+	if err != nil {
+		tb.Fatalf("read ClickHouse schema: %v", err)
+	}
+	for _, statement := range strings.Split(string(schema), ";") {
+		statement = strings.TrimSpace(strings.ReplaceAll(statement, "waf.", database+"."))
+		if statement == "" {
+			continue
+		}
+		if err = clickHouseExec(tb, client, statement); err != nil {
+			tb.Fatalf("create isolated ClickHouse schema: %v", err)
+		}
+	}
+	return client
 }
 
 func envValue(key, fallback string) string {

@@ -144,6 +144,12 @@ func TestAnalyticsQueriesAlwaysScopeByTenantAndSite(t *testing.T) {
 		if !strings.Contains(query, "tenant_id={tenant_id:UUID}") || !strings.Contains(query, "site_id={site_id:UUID}") {
 			t.Errorf("%s query lacks tenant/site predicates: %s", kind, query)
 		}
+		if !strings.Contains(query, "{from:DateTime64(3)}") || !strings.Contains(query, "{to:DateTime64(3)}") {
+			t.Errorf("%s query lacks typed time parameters: %s", kind, query)
+		}
+		if (kind == "timeseries" || kind == "top") && !strings.Contains(query, "{limit:UInt32}") {
+			t.Errorf("%s query lacks typed result limit: %s", kind, query)
+		}
 	}
 }
 

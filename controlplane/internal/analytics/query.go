@@ -135,7 +135,9 @@ func (c ClickHouseHTTP) query(ctx context.Context, sql string, params url.Values
 		return nil, errors.New("invalid ClickHouse endpoint")
 	}
 	query := base.Query()
-	query.Set("database", c.Database)
+	if c.Database != "" {
+		query.Set("database", c.Database)
+	}
 	query.Set("query", sql+" FORMAT JSONEachRow")
 	for key, values := range params {
 		for _, value := range values {
