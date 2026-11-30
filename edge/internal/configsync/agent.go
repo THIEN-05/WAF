@@ -14,6 +14,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"strings"
@@ -39,13 +40,14 @@ type Notifier interface {
 	Subscribe(context.Context, string) (<-chan struct{}, error)
 }
 type EmergencyNotifier interface {
-	SubscribeEmergency(context.Context, string) (<-chan []byte, error)
+	SubscribeEmergency(context.Context, string, string) (<-chan []byte, error)
 }
 
 type SnapshotInstaller interface{ Apply(*wafcore.Snapshot) error }
 
 type Registration struct {
 	EdgeID string `json:"edge_id"`
+	Region string `json:"region"`
 	IssuedCertificate
 }
 
@@ -63,21 +65,23 @@ type SnapshotReply struct {
 }
 
 type Heartbeat struct {
-	SnapshotVersion   uint64        `json:"snapshot_version"`
-	SnapshotAge       time.Duration `json:"snapshot_age"`
-	SnapshotError     string        `json:"snapshot_error,omitempty"`
-	CPUPercent        float64       `json:"cpu_percent,omitempty"`
-	MemoryBytes       uint64        `json:"memory_bytes"`
-	RequestsPerSec    float64       `json:"requests_per_sec,omitempty"`
-	ErrorsPerSec      float64       `json:"errors_per_sec,omitempty"`
-	P99               time.Duration `json:"p99,omitempty"`
-	CertificateExpiry time.Time     `json:"certificate_expiry"`
-	LogDropped        uint64        `json:"log_dropped,omitempty"`
+	SnapshotVersion    uint64    `json:"snapshot_version"`
+	SnapshotAgeSeconds int64     `json:"snapshot_age_seconds"`
+	SnapshotError      string    `json:"snapshot_error,omitempty"`
+	CPUPercent         float64   `json:"cpu_percent"`
+	MemoryBytes        uint64    `json:"memory_bytes"`
+	RPS                float64   `json:"rps"`
+	ErrorRate          float64   `json:"error_rate"`
+	BlockRate          float64   `json:"block_rate"`
+	P99Millis          float64   `json:"p99_ms"`
+	CertificateExpiry  time.Time `json:"certificate_expiry"`
+	LogDropped         uint64    `json:"log_dropped"`
 }
 
 type SecretBundle struct {
 	Values       map[string][]byte
 	Certificates map[string]tls.Certificate
+	Envelopes    []wafcore.SecretEnvelope
 }
 
 type SecretSink interface{ Replace(SecretBundle) error }
@@ -298,6 +302,7 @@ type SnapshotStatus struct {
 
 type AgentConfig struct {
 	EdgeID             string
+	Region             string
 	RegistrationToken  string
 	PrivateKey         any // optional caller-owned key; otherwise a new ECDSA key is generated in RAM
 	PublicKeys         map[string]ed25519.PublicKey
@@ -357,6 +362,11 @@ func NewAgent(client CPClient, notifier Notifier, installer SnapshotInstaller, s
 		cfg.SnapshotStaleAfter = time.Hour
 	}
 	a := &Agent{client: client, notifier: notifier, installer: installer, secrets: secrets, cfg: cfg, edgeID: cfg.EdgeID}
+	if cfg.CommandVerifier != nil && cfg.EdgeID != "" && cfg.Region != "" {
+		if err := cfg.CommandVerifier.SetAudience(cfg.Region, cfg.EdgeID); err != nil {
+			return nil, err
+		}
+	}
 	a.publishStatus()
 	return a, nil
 }
@@ -420,12 +430,14 @@ func decodeSignature(raw string) ([]byte, error) { return hex.DecodeString(raw) 
 func EmergencyCommandSigningBytes(c EmergencyCommand) ([]byte, error) {
 	canonical, err := json.Marshal(struct {
 		KeyID     string          `json:"kid"`
+		Region    string          `json:"region"`
+		EdgeID    string          `json:"edge_id"`
 		Nonce     string          `json:"nonce"`
 		ExpiresAt time.Time       `json:"expires_at"`
 		Action    string          `json:"action"`
 		Target    string          `json:"target"`
 		Payload   json.RawMessage `json:"payload,omitempty"`
-	}{c.KeyID, c.Nonce, c.ExpiresAt.UTC(), c.Action, c.Target, c.Payload})
+	}{c.KeyID, c.Region, c.EdgeID, c.Nonce, c.ExpiresAt.UTC(), c.Action, c.Target, c.Payload})
 	if err != nil {
 		return nil, err
 	}
@@ -438,11 +450,16 @@ func (a *Agent) Bootstrap(ctx context.Context) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.edgeID != "" && len(a.cert.Certificate) > 0 {
+		if a.cfg.CommandVerifier != nil {
+			if err := a.cfg.CommandVerifier.SetAudience(a.cfg.Region, a.edgeID); err != nil {
+				return err
+			}
+		}
 		if a.secrets == nil {
 			a.bootstrapped = true
 			return nil
 		}
-		if err := a.refreshSecrets(ctx, a.edgeID); err != nil {
+		if err := a.refreshSecretsWithKey(ctx, a.edgeID, a.cert.PrivateKey); err != nil {
 			return err
 		}
 		a.bootstrapped = true
@@ -459,15 +476,20 @@ func (a *Agent) Bootstrap(ctx context.Context) error {
 	if registration.EdgeID == "" {
 		return errors.New("registration returned empty edge id")
 	}
+	if a.cfg.CommandVerifier != nil {
+		if err = a.cfg.CommandVerifier.SetAudience(registration.Region, registration.EdgeID); err != nil {
+			return fmt.Errorf("bind emergency command audience: %w", err)
+		}
+	}
 	cert, expiry, err := validateIssuedCertificate(registration.IssuedCertificate, key)
 	if err != nil {
 		return fmt.Errorf("parse issued edge certificate: %w", err)
 	}
-	a.edgeID, a.cert, a.certExpiry = registration.EdgeID, cert, expiry
+	a.edgeID, a.cfg.Region, a.cert, a.certExpiry = registration.EdgeID, registration.Region, cert, expiry
 	a.cfg.RegistrationToken = ""
 	a.client.SetClientCertificate(cert)
 	if a.secrets != nil {
-		if err = a.refreshSecrets(ctx, a.edgeID); err != nil {
+		if err = a.refreshSecretsWithKey(ctx, a.edgeID, a.cert.PrivateKey); err != nil {
 			return err
 		}
 	}
@@ -488,12 +510,54 @@ func (a *Agent) refreshSecrets(ctx context.Context, id string) error {
 	if a.secrets == nil {
 		return nil
 	}
+	a.mu.Lock()
+	privateKey := a.cert.PrivateKey
+	a.mu.Unlock()
+	return a.refreshSecretsWithKey(ctx, id, privateKey)
+}
+
+func (a *Agent) refreshSecretsWithKey(ctx context.Context, id string, privateKey any) error {
+	if a.secrets == nil {
+		return nil
+	}
 	bundle, err := a.client.FetchSecrets(ctx, id)
 	if err != nil {
 		return fmt.Errorf("fetch edge secrets: %w", err)
 	}
+	var decrypted [][]byte
+	for _, envelope := range bundle.Envelopes {
+		key, ok := privateKey.(*ecdsa.PrivateKey)
+		if !ok {
+			return errors.New("edge secret envelopes require the registered ECDSA private key")
+		}
+		value, decryptErr := wafcore.DecryptSecretEnvelope(id, key, envelope)
+		if decryptErr != nil {
+			for _, prior := range decrypted {
+				clear(prior)
+			}
+			return fmt.Errorf("decrypt edge secret envelope: %w", decryptErr)
+		}
+		if bundle.Values == nil {
+			bundle.Values = make(map[string][]byte)
+		}
+		if _, exists := bundle.Values[envelope.SecretID]; exists {
+			clear(value)
+			for _, prior := range decrypted {
+				clear(prior)
+			}
+			return errors.New("duplicate edge secret id in envelope bundle")
+		}
+		bundle.Values[envelope.SecretID] = value
+		decrypted = append(decrypted, value)
+	}
 	if err = a.secrets.Replace(bundle); err != nil {
+		for _, value := range decrypted {
+			clear(value)
+		}
 		return fmt.Errorf("install edge secrets: %w", err)
+	}
+	for _, value := range decrypted {
+		clear(value)
 	}
 	if a.cfg.OnSecrets != nil {
 		if err = a.cfg.OnSecrets(); err != nil {
@@ -616,7 +680,7 @@ func (a *Agent) Run(ctx context.Context) error {
 	}
 	var updates <-chan struct{}
 	if a.notifier != nil {
-		ch, err := a.notifier.Subscribe(ctx, a.edgeID)
+		ch, err := a.notifier.Subscribe(ctx, "config.updated")
 		if err == nil {
 			updates = ch
 		} else {
@@ -624,7 +688,7 @@ func (a *Agent) Run(ctx context.Context) error {
 		}
 	}
 	if emergency, ok := a.notifier.(EmergencyNotifier); ok && a.cfg.CommandVerifier != nil && a.cfg.EmergencyHandler != nil {
-		commands, err := emergency.SubscribeEmergency(ctx, a.edgeID)
+		commands, err := emergency.SubscribeEmergency(ctx, a.cfg.Region, a.edgeID)
 		if err != nil {
 			a.recordSnapshotError(fmt.Errorf("NATS emergency subscription: %w", err))
 		} else {
@@ -664,7 +728,7 @@ func (a *Agent) Run(ctx context.Context) error {
 				values = a.cfg.HeartbeatValues()
 			}
 			status := a.Status()
-			values.SnapshotVersion, values.SnapshotAge = status.Version, status.Age
+			values.SnapshotVersion, values.SnapshotAgeSeconds = status.Version, int64(status.Age.Seconds())
 			values.SnapshotError = status.LastError
 			if len(values.SnapshotError) > 256 {
 				values.SnapshotError = values.SnapshotError[:256]
@@ -783,6 +847,8 @@ func validateIssuedCertificate(issued IssuedCertificate, privateKey any) (tls.Ce
 // and atomically rejects replayed nonces within a bounded in-memory window.
 type EmergencyCommand struct {
 	KeyID     string          `json:"kid"`
+	Region    string          `json:"region"`
+	EdgeID    string          `json:"edge_id"`
 	Nonce     string          `json:"nonce"`
 	ExpiresAt time.Time       `json:"expires_at"`
 	Action    string          `json:"action"`
@@ -791,14 +857,20 @@ type EmergencyCommand struct {
 	Signature string          `json:"signature"`
 }
 type CommandVerifier struct {
-	keys map[string]ed25519.PublicKey
-	mu   sync.Mutex
-	seen map[string]time.Time
-	max  int
-	now  func() time.Time
+	keys   map[string]ed25519.PublicKey
+	region string
+	edgeID string
+	mu     sync.Mutex
+	nonces NonceStore
+	max    int
+	now    func() time.Time
 }
 
 func NewCommandVerifier(keys map[string]ed25519.PublicKey, max int, now func() time.Time) *CommandVerifier {
+	return NewCommandVerifierWithStore(keys, max, now, NewMemoryNonceStore(max, now))
+}
+
+func NewCommandVerifierWithStore(keys map[string]ed25519.PublicKey, max int, now func() time.Time, store NonceStore) *CommandVerifier {
 	if max < 1 {
 		max = 10000
 	}
@@ -809,7 +881,19 @@ func NewCommandVerifier(keys map[string]ed25519.PublicKey, max int, now func() t
 	for k, v := range keys {
 		copied[k] = append(ed25519.PublicKey(nil), v...)
 	}
-	return &CommandVerifier{keys: copied, seen: map[string]time.Time{}, max: max, now: now}
+	if store == nil {
+		store = NewMemoryNonceStore(max, now)
+	}
+	return &CommandVerifier{keys: copied, nonces: store, max: max, now: now}
+}
+func (v *CommandVerifier) SetAudience(region, edgeID string) error {
+	if region == "" || edgeID == "" || len(region) > 64 || len(edgeID) > 64 || strings.ContainsAny(region+edgeID, ".*/\\\r\n") {
+		return errors.New("invalid emergency command audience")
+	}
+	v.mu.Lock()
+	v.region, v.edgeID = region, edgeID
+	v.mu.Unlock()
+	return nil
 }
 func (v *CommandVerifier) Verify(c EmergencyCommand) error {
 	key, ok := v.keys[c.KeyID]
@@ -822,6 +906,12 @@ func (v *CommandVerifier) Verify(c EmergencyCommand) error {
 	}
 	if len(c.Nonce) > 128 || len(c.Payload) > 48<<10 {
 		return errors.New("emergency command exceeds size limits")
+	}
+	v.mu.Lock()
+	region, edgeID := v.region, v.edgeID
+	v.mu.Unlock()
+	if c.Region == "" || c.EdgeID == "" || (region != "" && c.Region != region) || (edgeID != "" && c.EdgeID != edgeID) {
+		return errors.New("emergency command audience rejected")
 	}
 	switch c.Action {
 	case "ban_ip", "purge_cache", "under_attack", "acme_token", "drain":
@@ -836,20 +926,13 @@ func (v *CommandVerifier) Verify(c EmergencyCommand) error {
 	if c.Nonce == "" || !c.ExpiresAt.After(now) || c.ExpiresAt.Sub(now) > 5*time.Minute {
 		return errors.New("emergency command nonce/expiry rejected")
 	}
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	for nonce, expiry := range v.seen {
-		if !expiry.After(now) {
-			delete(v.seen, nonce)
-		}
+	used, err := v.nonces.Use(c.Nonce, c.ExpiresAt, now)
+	if err != nil {
+		return fmt.Errorf("emergency replay store: %w", err)
 	}
-	if _, exists := v.seen[c.Nonce]; exists {
+	if used {
 		return errors.New("emergency command replay rejected")
 	}
-	if len(v.seen) >= v.max {
-		return errors.New("emergency command replay cache full")
-	}
-	v.seen[c.Nonce] = c.ExpiresAt
 	return nil
 }
 
@@ -933,7 +1016,7 @@ func (v *CommandVerifier) Consume(ctx context.Context, commands <-chan []byte, h
 			var err error
 			if len(raw) > 64<<10 {
 				err = errors.New("emergency command exceeds 64 KiB")
-			} else if err = json.Unmarshal(raw, &command); err == nil {
+			} else if err = decodeEmergencyCommand(raw, &command); err == nil {
 				err = v.Verify(command)
 			}
 			if err == nil {
@@ -944,4 +1027,20 @@ func (v *CommandVerifier) Consume(ctx context.Context, commands <-chan []byte, h
 			}
 		}
 	}
+}
+
+func decodeEmergencyCommand(raw []byte, command *EmergencyCommand) error {
+	decoder := json.NewDecoder(strings.NewReader(string(raw)))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(command); err != nil {
+		return err
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
+		if err == nil {
+			return errors.New("multiple emergency command JSON values")
+		}
+		return err
+	}
+	return nil
 }

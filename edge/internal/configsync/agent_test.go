@@ -197,6 +197,32 @@ func TestAgentRefreshSecretsUsesAuthenticatedClientAndCallback(t *testing.T) {
 	}
 }
 
+func TestAgentDecryptsPerEdgeSecretEnvelopeIntoMemory(t *testing.T) {
+	privateKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plaintext := []byte("per-edge-secret-value")
+	envelope, err := wafcore.EncryptSecretForEdge("edge-a", "origin-key", &privateKey.PublicKey, plaintext)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &fakeCP{secrets: SecretBundle{Envelopes: []wafcore.SecretEnvelope{envelope}}}
+	store := NewMemorySecrets()
+	agent := &Agent{client: client, secrets: store}
+	if err = agent.refreshSecretsWithKey(context.Background(), "edge-a", privateKey); err != nil {
+		t.Fatal(err)
+	}
+	got, ok := store.Secret("origin-key")
+	if !ok || string(got) != string(plaintext) {
+		t.Fatalf("decrypted secret=%q ok=%v", got, ok)
+	}
+	clear(got)
+	if err = agent.refreshSecretsWithKey(context.Background(), "edge-b", privateKey); err == nil {
+		t.Fatal("accepted envelope addressed to a different edge")
+	}
+}
+
 func TestAgentRenewsCertificateBeforeExpiry(t *testing.T) {
 	client := &fakeCP{}
 	client.registerFn = func(_ string, csr []byte) (Registration, error) {
@@ -352,7 +378,10 @@ func TestCommandVerifierRejectsReplayExpiredAndTamperedCommands(t *testing.T) {
 	}
 	now := time.Now().UTC()
 	verifier := NewCommandVerifier(map[string]ed25519.PublicKey{"cmd-v1": pub}, 2, func() time.Time { return now })
-	command := EmergencyCommand{KeyID: "cmd-v1", Nonce: "nonce-1", ExpiresAt: now.Add(time.Minute), Action: "under_attack", Target: "site-1", Payload: []byte(`{"enabled":true}`)}
+	if err = verifier.SetAudience("region-a", "edge-a"); err != nil {
+		t.Fatal(err)
+	}
+	command := EmergencyCommand{KeyID: "cmd-v1", Region: "region-a", EdgeID: "edge-a", Nonce: "nonce-1", ExpiresAt: now.Add(time.Minute), Action: "under_attack", Target: "site-1", Payload: []byte(`{"enabled":true}`)}
 	message, err := EmergencyCommandSigningBytes(command)
 	if err != nil {
 		t.Fatal(err)
@@ -369,6 +398,17 @@ func TestCommandVerifierRejectsReplayExpiredAndTamperedCommands(t *testing.T) {
 	tampered.Nonce = "nonce-2"
 	if err = verifier.Verify(tampered); err == nil {
 		t.Fatal("tampered command accepted")
+	}
+	wrongEdge := command
+	wrongEdge.Nonce = "nonce-other-edge"
+	wrongEdge.EdgeID = "edge-b"
+	message, err = EmergencyCommandSigningBytes(wrongEdge)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrongEdge.Signature = hex.EncodeToString(ed25519.Sign(priv, message))
+	if err = verifier.Verify(wrongEdge); err == nil {
+		t.Fatal("validly signed command for another edge accepted")
 	}
 	expired := command
 	expired.Nonce = "nonce-3"

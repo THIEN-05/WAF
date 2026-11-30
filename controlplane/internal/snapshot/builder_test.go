@@ -37,11 +37,13 @@ func (m *memoryObjects) Delete(_ context.Context, key string) error {
 }
 
 type memoryRepository struct {
-	candidates []Candidate
-	latest     Record
-	reserved   uint64
-	published  []Record
-	failed     []uint64
+	candidates     []Candidate
+	latest         Record
+	rollbackSource Record
+	reserved       uint64
+	published      []Record
+	rolledBack     []Record
+	failed         []uint64
 }
 
 func (m *memoryRepository) LoadRegion(context.Context, string) ([]Candidate, error) {
@@ -65,6 +67,14 @@ func (m *memoryRepository) Publish(_ context.Context, _ string, r Record) ([]str
 func (m *memoryRepository) Fail(_ context.Context, _ string, v uint64) error {
 	m.failed = append(m.failed, v)
 	return nil
+}
+func (m *memoryRepository) RollbackSource(context.Context, string, uint64) (Record, error) {
+	return m.rollbackSource, nil
+}
+func (m *memoryRepository) PublishRollback(_ context.Context, _ string, _ uint64, r Record) ([]string, error) {
+	m.latest = r
+	m.rolledBack = append(m.rolledBack, r)
+	return nil, nil
 }
 
 func testSite(id string) wafcore.Site {
@@ -111,6 +121,33 @@ func TestBuilderCapsEntitlementsAndKeepsOnlyBrokenSitesFromLastGood(t *testing.T
 	}
 	if record.ObjectKey != "snapshots/us-east/2.json.gz" || len(repo.published) != 1 || repo.latest.Version != 2 {
 		t.Fatalf("publish metadata mismatch: %#v", record)
+	}
+}
+
+func TestRollbackPublishesPreviousContentAtANewerVersion(t *testing.T) {
+	ctx := context.Background()
+	public, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous := wafcore.Snapshot{SchemaVersion: wafcore.SnapshotSchemaVersion, Version: 8, GeneratedAt: time.Unix(80, 0).UTC(), Global: wafcore.GlobalConfig{ManagedRuleset: "old"}, Sites: []wafcore.Site{testSite("previous")}}
+	signed, err := wafcore.SignSnapshot(previous, "k", private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	objects := &memoryObjects{values: map[string][]byte{"snapshots/eu/8.json.gz": signed}}
+	repo := &memoryRepository{reserved: 10, rollbackSource: Record{Version: 8, ObjectKey: "snapshots/eu/8.json.gz"}}
+	builder := Builder{Repository: repo, Objects: objects, Signer: SecretSigner{Store: keyStore{key: private}, KeyID: "k"}, PublicKeys: map[string]ed25519.PublicKey{"k": public}, Now: func() time.Time { return time.Unix(100, 0) }}
+	got, err := builder.Rollback(ctx, "eu", 9)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verified, err := wafcore.VerifySnapshot(got.Signed, builder.PublicKeys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Version != 11 || got.RollbackOf != 8 || verified.Version != 11 || verified.Global.ManagedRuleset != "old" || verified.Sites[0].ID != "previous" {
+		t.Fatalf("rollback record=%+v snapshot=%+v; want old content at fresh version 11", got, verified)
 	}
 }
 

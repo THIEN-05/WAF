@@ -15,6 +15,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"github.com/example/wafplatform/pkg/wafcore"
 )
 
 const maxControlPlaneResponse = 32 << 20
@@ -224,7 +226,8 @@ func (h *HTTPClient) FetchSecrets(ctx context.Context, edgeID string) (SecretBun
 		return SecretBundle{}, err
 	}
 	var wire struct {
-		Values       map[string][]byte `json:"values"`
+		Values       map[string][]byte        `json:"values"`
+		Envelopes    []wafcore.SecretEnvelope `json:"envelopes"`
 		Certificates map[string]struct {
 			CertificatePEM string `json:"certificate_pem"`
 			PrivateKeyPEM  string `json:"private_key_pem"`
@@ -233,7 +236,7 @@ func (h *HTTPClient) FetchSecrets(ctx context.Context, edgeID string) (SecretBun
 	if err = json.Unmarshal(raw, &wire); err != nil {
 		return SecretBundle{}, err
 	}
-	bundle := SecretBundle{Values: wire.Values, Certificates: map[string]tls.Certificate{}}
+	bundle := SecretBundle{Values: wire.Values, Certificates: map[string]tls.Certificate{}, Envelopes: wire.Envelopes}
 	for host, pair := range wire.Certificates {
 		cert, e := tls.X509KeyPair([]byte(pair.CertificatePEM), []byte(pair.PrivateKeyPEM))
 		if e != nil {

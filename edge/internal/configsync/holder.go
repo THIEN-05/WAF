@@ -74,8 +74,18 @@ func (h *Holder) ApplyUnsignedLocalJSON(raw []byte) error { // Local dev snapsho
 // LoadPublicKeys loads a keyring from EDGE_PUBLIC_KEYS (kid=base64,kid=base64)
 // or EDGE_PUBLIC_KEYS_FILE (one kid=base64 entry per line). Production must provide one.
 func LoadPublicKeys() (map[string]ed25519.PublicKey, error) {
-	data := os.Getenv("EDGE_PUBLIC_KEYS")
-	if file := os.Getenv("EDGE_PUBLIC_KEYS_FILE"); file != "" {
+	return loadEd25519Keys(os.Getenv("EDGE_PUBLIC_KEYS"), os.Getenv("EDGE_PUBLIC_KEYS_FILE"), "EDGE_PUBLIC_KEYS")
+}
+
+// LoadEmergencyPublicKeys loads the independent keyring used for signed
+// emergency commands. Emergency signing keys must not be inferred from the
+// snapshot signing key configuration.
+func LoadEmergencyPublicKeys() (map[string]ed25519.PublicKey, error) {
+	return loadEd25519Keys(os.Getenv("EDGE_EMERGENCY_PUBLIC_KEYS"), os.Getenv("EDGE_EMERGENCY_PUBLIC_KEYS_FILE"), "EDGE_EMERGENCY_PUBLIC_KEYS")
+}
+
+func loadEd25519Keys(data, file, envName string) (map[string]ed25519.PublicKey, error) {
+	if file != "" {
 		b, err := os.ReadFile(filepath.Clean(file)) //nolint:gosec // keyring file is explicitly configured by the operator
 		if err != nil {
 			return nil, fmt.Errorf("read public key file: %w", err)
@@ -103,7 +113,7 @@ func LoadPublicKeys() (map[string]ed25519.PublicKey, error) {
 		}
 		keys[strings.TrimSpace(parts[0])] = ed25519.PublicKey(key)
 	}
-	if len(keys) == 0 && strings.EqualFold(os.Getenv("EDGE_ENV"), "production") {
+	if len(keys) == 0 && strings.EqualFold(os.Getenv("EDGE_ENV"), "production") && envName == "EDGE_PUBLIC_KEYS" {
 		return nil, fmt.Errorf("production requires EDGE_PUBLIC_KEYS or EDGE_PUBLIC_KEYS_FILE")
 	}
 	return keys, nil

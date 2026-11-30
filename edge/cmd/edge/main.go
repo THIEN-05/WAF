@@ -14,8 +14,10 @@ import (
 	"os/signal"
 	"path/filepath"
 	goruntime "runtime"
+	runtimemetrics "runtime/metrics"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -108,6 +110,14 @@ func run() error {
 			return errors.New("EDGE_CERT_DIR or CP-provisioned TLS certificates are required in production")
 		}
 	}
+	challengeValues, err := loadChallenges(os.Getenv("EDGE_ACME_CHALLENGE_FILE"))
+	if err != nil {
+		return fmt.Errorf("nạp token ACME: %w", err)
+	}
+	challengeTokens, err := configsync.NewChallengeTokens(challengeValues)
+	if err != nil {
+		return fmt.Errorf("ACME token store: %w", err)
+	}
 	core.SetVerifiedBotResolver(bot.NewVerifiedResolver(net.DefaultResolver, []string{"googlebot.com", "search.msn.com", "duckduckgo.com"}, nil, 10*time.Minute))
 	challengeKeys, err := loadChallengeKeyring()
 	if err != nil {
@@ -166,6 +176,10 @@ func run() error {
 	var cpAgent *configsync.Agent
 	var cpSecrets *configsync.MemorySecrets
 	var cpInstaller edgeSnapshotInstaller
+	var cpNotifier configsync.Notifier
+	var commandVerifier *configsync.CommandVerifier
+	var emergencyHandler configsync.EmergencyHandler
+	drainSignal := make(chan struct{})
 	cpSecretsReady := false
 	if cpURL != "" {
 		token := strings.TrimSpace(os.Getenv("EDGE_REGISTRATION_TOKEN"))
@@ -187,6 +201,32 @@ func run() error {
 		if clientErr != nil {
 			return clientErr
 		}
+		if notifierURL := strings.TrimSpace(os.Getenv("EDGE_NATS_URL")); notifierURL != "" {
+			notifier, notifierErr := configsync.NewNATSNotifier(notifierURL)
+			if notifierErr != nil {
+				return fmt.Errorf("connect edge config NATS: %w", notifierErr)
+			}
+			cpNotifier = notifier
+			defer notifier.Close()
+			emergencyKeys, loadErr := configsync.LoadEmergencyPublicKeys()
+			if loadErr != nil {
+				return fmt.Errorf("load emergency command public keys: %w", loadErr)
+			}
+			if len(emergencyKeys) == 0 {
+				return errors.New("EDGE_EMERGENCY_PUBLIC_KEYS or EDGE_EMERGENCY_PUBLIC_KEYS_FILE is required with edge NATS")
+			}
+			noncePath := strings.TrimSpace(os.Getenv("EDGE_EMERGENCY_NONCE_STORE"))
+			if noncePath == "" {
+				return errors.New("EDGE_EMERGENCY_NONCE_STORE is required with edge NATS")
+			}
+			nonceStore, storeErr := configsync.NewFileNonceStore(noncePath, 10000)
+			if storeErr != nil {
+				return fmt.Errorf("configure emergency replay store: %w", storeErr)
+			}
+			commandVerifier = configsync.NewCommandVerifierWithStore(emergencyKeys, 10000, time.Now, nonceStore)
+			actions := &edgeEmergencyActions{core: core, tokens: challengeTokens, drain: drainSignal}
+			emergencyHandler = configsync.EmergencyDispatcher{Actions: actions}
+		}
 		cpSecrets = configsync.NewMemorySecrets()
 		if siteCertCache != nil {
 			if err = cpSecrets.SetCertificateStore(siteCertCache); err != nil {
@@ -194,16 +234,24 @@ func run() error {
 			}
 		}
 		cpInstaller = edgeSnapshotInstaller{core: core, secrets: cpSecrets}
-		cpAgent, err = configsync.NewAgent(client, nil, cpInstaller, cpSecrets, configsync.AgentConfig{
-			EdgeID: os.Getenv("EDGE_ID"), RegistrationToken: token, PublicKeys: keys, LastGoodPath: lastGood,
+		cpuPercent := newCPUPercentSampler()
+		cpAgent, err = configsync.NewAgent(client, cpNotifier, cpInstaller, cpSecrets, configsync.AgentConfig{
+			EdgeID: os.Getenv("EDGE_ID"), Region: os.Getenv("REGION"), RegistrationToken: token, PublicKeys: keys, LastGoodPath: lastGood,
 			OnSnapshotError:   func(err error) { log.Printf("config sync error: %q", err.Error()) },
 			OnSnapshotStale:   func(age time.Duration) { log.Printf("config sync warning: stale snapshot age=%q", age) },
 			OnSnapshotVersion: func(version uint64) { log.Printf("config sync applied snapshot version=%d", version) },
 			OnSecrets:         cpInstaller.RefreshSecrets,
+			CommandVerifier:   commandVerifier,
+			EmergencyHandler:  emergencyHandler,
 			HeartbeatValues: func() configsync.Heartbeat {
 				var memory goruntime.MemStats
 				goruntime.ReadMemStats(&memory)
-				return configsync.Heartbeat{MemoryBytes: memory.Alloc}
+				stats := core.HeartbeatStats(time.Minute)
+				errorRate := 0.0
+				if stats.RequestsPerSec > 0 {
+					errorRate = stats.ErrorsPerSec / stats.RequestsPerSec
+				}
+				return configsync.Heartbeat{CPUPercent: cpuPercent(), MemoryBytes: memory.HeapAlloc, RPS: stats.RequestsPerSec, ErrorRate: errorRate, BlockRate: stats.BlockRate, P99Millis: float64(stats.P99) / float64(time.Millisecond), LogDropped: shipper.Dropped()}
 			},
 		})
 		if err != nil {
@@ -258,14 +306,6 @@ func run() error {
 				return errors.New("CP did not provision any site TLS certificate")
 			}
 		}
-		challenges, err := loadChallenges(os.Getenv("EDGE_ACME_CHALLENGE_FILE"))
-		if err != nil {
-			return fmt.Errorf("nạp token ACME: %w", err)
-		}
-		challengeTokens, err := configsync.NewChallengeTokens(challenges)
-		if err != nil {
-			return fmt.Errorf("ACME token store: %w", err)
-		}
 		servers, err := listener.Start(listener.Config{
 			HTTPAddr: server.Env("EDGE_HTTP_ADDR", ":8080"), TLSAddr: tlsAddr, Cache: cache,
 			HTTPChallengeToken: challengeTokens.Lookup,
@@ -276,9 +316,9 @@ func run() error {
 		}
 		return shutdownOnSignal(func(ctx context.Context) error {
 			return errors.Join(servers.Shutdown(ctx), metrics.Shutdown(ctx))
-		}, core)
+		}, core, drainSignal)
 	}
-	return serveHTTP(core, metrics, server.Env("EDGE_ADDR", ":8080"))
+	return serveHTTP(core, metrics, server.Env("EDGE_ADDR", ":8080"), drainSignal)
 }
 
 // loadChallengeKeyring reads externally provisioned secrets; key bytes never enter snapshots or logs.
@@ -468,6 +508,38 @@ func envInt(name string, fallback int) int {
 	return parsed
 }
 
+func newCPUPercentSampler() func() float64 {
+	var mu sync.Mutex
+	lastAt := time.Now()
+	lastCPU := readRuntimeCPUSeconds()
+	return func() float64 {
+		now := time.Now()
+		cpu := readRuntimeCPUSeconds()
+		mu.Lock()
+		defer mu.Unlock()
+		elapsed := now.Sub(lastAt).Seconds()
+		used := cpu - lastCPU
+		lastAt, lastCPU = now, cpu
+		if elapsed <= 0 || used < 0 {
+			return 0
+		}
+		percent := used / elapsed / float64(goruntime.NumCPU()) * 100
+		if percent > 100 {
+			return 100
+		}
+		return percent
+	}
+}
+
+func readRuntimeCPUSeconds() float64 {
+	sample := []runtimemetrics.Sample{{Name: "/cpu/classes/total:cpu-seconds"}}
+	runtimemetrics.Read(sample)
+	if sample[0].Value.Kind() != runtimemetrics.KindFloat64 {
+		return 0
+	}
+	return sample[0].Value.Float64()
+}
+
 type edgeSnapshotInstaller struct {
 	core    *edgecore.Edge
 	secrets *configsync.MemorySecrets
@@ -524,13 +596,16 @@ func serveMetrics(srv *http.Server) {
 	}
 }
 
-func serveHTTP(core *edgecore.Edge, metrics *http.Server, addr string) error {
+func serveHTTP(core *edgecore.Edge, metrics *http.Server, addr string, drainSignal <-chan struct{}) error {
 	srv := &http.Server{Addr: addr, Handler: core, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 48 << 10}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	shutdownErr := make(chan error, 1)
 	go func() {
-		<-ctx.Done()
+		select {
+		case <-ctx.Done():
+		case <-drainSignal:
+		}
 		core.SetReady(false)
 		drain, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
@@ -543,10 +618,13 @@ func serveHTTP(core *edgecore.Edge, metrics *http.Server, addr string) error {
 	return <-shutdownErr
 }
 
-func shutdownOnSignal(shutdown func(context.Context) error, core *edgecore.Edge) error {
+func shutdownOnSignal(shutdown func(context.Context) error, core *edgecore.Edge, drainSignal <-chan struct{}) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	<-ctx.Done()
+	select {
+	case <-ctx.Done():
+	case <-drainSignal:
+	}
 	core.SetReady(false)
 	drain, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()

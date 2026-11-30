@@ -19,6 +19,103 @@ import (
 type PostgresRepository struct{ Pool *pgxpool.Pool }
 
 var ErrStaleBuild = errors.New("snapshot build finished behind a newer active version")
+var ErrRolloutInProgress = errors.New("a snapshot rollout is already in progress for this region")
+
+type RolloutResult struct {
+	Region, Reason           string
+	Version, PreviousVersion uint64
+	State                    RolloutState
+}
+
+type SnapshotObjectDeleter interface {
+	Delete(context.Context, string) error
+}
+
+func (p PostgresRepository) EnqueueObjectDeletion(ctx context.Context, key string, cause error) error {
+	if p.Pool == nil || key == "" || len(key) > 1024 {
+		return errors.New("invalid snapshot object deletion job")
+	}
+	lastError := ""
+	if cause != nil {
+		lastError = strings.ToValidUTF8(cause.Error(), "?")
+		if len(lastError) > 512 {
+			lastError = lastError[:512]
+		}
+	}
+	_, err := p.Pool.Exec(ctx, `INSERT INTO public.snapshot_object_delete_queue(object_key,last_error) VALUES($1,$2)
+ON CONFLICT(object_key) DO UPDATE SET available_at=LEAST(public.snapshot_object_delete_queue.available_at,now()),last_error=EXCLUDED.last_error,updated_at=now()`, key, lastError)
+	return err
+}
+
+// DispatchObjectDeletions retries idempotent S3 deletes from a durable queue.
+// Holding row locks across Delete is intentional: a crash after the remote
+// delete but before the DB commit simply retries the same idempotent operation.
+func (p PostgresRepository) DispatchObjectDeletions(ctx context.Context, objects SnapshotObjectDeleter, limit int) (int, error) {
+	if p.Pool == nil || objects == nil {
+		return 0, errors.New("snapshot object deletion worker is not configured")
+	}
+	if limit <= 0 || limit > 1000 {
+		limit = 100
+	}
+	tx, err := p.Pool.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	rows, err := tx.Query(ctx, `SELECT object_key,attempts FROM public.snapshot_object_delete_queue
+WHERE available_at<=now() ORDER BY available_at,created_at LIMIT $1 FOR UPDATE SKIP LOCKED`, limit)
+	if err != nil {
+		return 0, err
+	}
+	type pendingDelete struct {
+		key      string
+		attempts int
+	}
+	jobs := make([]pendingDelete, 0, limit)
+	for rows.Next() {
+		var job pendingDelete
+		if err = rows.Scan(&job.key, &job.attempts); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		jobs = append(jobs, job)
+	}
+	if err = rows.Err(); err != nil {
+		rows.Close()
+		return 0, err
+	}
+	rows.Close()
+	completed := 0
+	for _, job := range jobs {
+		deleteErr := objects.Delete(ctx, job.key)
+		if deleteErr == nil {
+			if _, err = tx.Exec(ctx, `DELETE FROM public.snapshot_object_delete_queue WHERE object_key=$1`, job.key); err != nil {
+				return completed, err
+			}
+			completed++
+			continue
+		}
+		lastError := strings.ToValidUTF8(deleteErr.Error(), "?")
+		if len(lastError) > 512 {
+			lastError = lastError[:512]
+		}
+		if _, err = tx.Exec(ctx, `UPDATE public.snapshot_object_delete_queue SET attempts=attempts+1,
+available_at=now()+make_interval(secs=>$2),last_error=$3,updated_at=now() WHERE object_key=$1`, job.key, objectDeleteBackoff(job.attempts), lastError); err != nil {
+			return completed, err
+		}
+	}
+	return completed, tx.Commit(ctx)
+}
+
+func objectDeleteBackoff(attempts int) int {
+	if attempts < 0 {
+		attempts = 0
+	}
+	if attempts >= 12 {
+		return 3600
+	}
+	return 1 << attempts
+}
 
 func (p PostgresRepository) LoadRegion(ctx context.Context, region string) ([]Candidate, error) {
 	if p.Pool == nil {
@@ -282,6 +379,41 @@ func (p PostgresRepository) Latest(ctx context.Context, region string) (Record, 
 	return rec, err
 }
 
+// LatestForEdge serves the candidate only to edges assigned to the configured
+// canary group. All other edges continue receiving the active snapshot.
+func (p PostgresRepository) LatestForEdge(ctx context.Context, edgeID, region string) (Record, error) {
+	var rec Record
+	err := p.Pool.QueryRow(ctx, `
+SELECT cs.version,coalesce(cs.rollback_of,0),cs.checksum,cs.signature,cs.object_key
+  FROM public.edges e
+  JOIN LATERAL (
+    SELECT candidate.*
+      FROM public.config_snapshots candidate
+     WHERE candidate.scope=e.region
+       AND (
+         (candidate.rollout_state='canary' AND EXISTS (
+            SELECT 1 FROM public.snapshot_rollout_policies pol
+             WHERE pol.region=e.region AND pol.canary_group=e.rollout_group
+         ) AND EXISTS (
+            SELECT 1 FROM public.snapshot_rollouts r
+             WHERE r.region=candidate.scope AND r.version=candidate.version AND r.state='canary'
+         ))
+         OR (candidate.rollout_state='active' AND NOT EXISTS (
+            SELECT 1 FROM public.snapshot_rollouts r
+            JOIN public.snapshot_rollout_policies pol ON pol.region=r.region
+             WHERE r.region=e.region AND r.state='canary' AND pol.canary_group=e.rollout_group
+         ))
+       )
+     ORDER BY CASE candidate.rollout_state WHEN 'canary' THEN 0 ELSE 1 END,candidate.version DESC
+     LIMIT 1
+  ) cs ON true
+ WHERE e.id=$1 AND e.region=$2`, edgeID, region).Scan(&rec.Version, &rec.RollbackOf, &rec.Checksum, &rec.Signature, &rec.ObjectKey)
+	if err == pgx.ErrNoRows {
+		return Record{}, ErrNoSnapshot
+	}
+	return rec, err
+}
+
 // ResolveEdge binds the verified client certificate to its registered edge row.
 // The certificate serial is stored as lowercase hexadecimal during enrollment.
 func (p PostgresRepository) ResolveEdge(ctx context.Context, cert *x509.Certificate) (string, string, error) {
@@ -333,6 +465,13 @@ func (p PostgresRepository) Publish(ctx context.Context, region string, record R
 	if _, err = tx.Exec(ctx, `SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended($1,0))`, region); err != nil {
 		return nil, err
 	}
+	var inProgress bool
+	if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM public.snapshot_rollouts WHERE region=$1 AND state IN ('pending','canary'))`, region).Scan(&inProgress); err != nil {
+		return nil, err
+	}
+	if inProgress {
+		return nil, ErrRolloutInProgress
+	}
 	var activeVersion uint64
 	activeErr := tx.QueryRow(ctx, `SELECT version FROM public.config_snapshots WHERE scope=$1 AND rollout_state='active' ORDER BY version DESC LIMIT 1`, region).Scan(&activeVersion)
 	if activeErr != nil && activeErr != pgx.ErrNoRows {
@@ -341,17 +480,58 @@ func (p PostgresRepository) Publish(ctx context.Context, region string, record R
 	if activeErr == nil && activeVersion >= record.Version {
 		return nil, ErrStaleBuild
 	}
-	if _, err = tx.Exec(ctx, `UPDATE public.config_snapshots SET rollout_state='superseded',updated_at=now() WHERE scope=$1 AND rollout_state='active'`, region); err != nil {
-		return nil, err
+	var previous *uint64
+	if activeErr == nil {
+		previous = &activeVersion
 	}
-	tag, err := tx.Exec(ctx, `UPDATE public.config_snapshots SET checksum=$3,signature=$4,object_key=$5,rollout_state='active',updated_at=now() WHERE scope=$1 AND version=$2 AND rollout_state='building'`, region, record.Version, record.Checksum, record.Signature, record.ObjectKey)
+	var canaryGroup string
+	var observationSeconds int
+	var maxError, maxBlock, maxP99 float64
+	policyErr := tx.QueryRow(ctx, `SELECT canary_group,observation_seconds,max_error_rate,max_block_rate,max_p99_ms FROM public.snapshot_rollout_policies WHERE region=$1`, region).Scan(&canaryGroup, &observationSeconds, &maxError, &maxBlock, &maxP99)
+	if policyErr != nil && policyErr != pgx.ErrNoRows {
+		return nil, policyErr
+	}
+	var canaryCount int
+	if canaryGroup != "" {
+		if err = tx.QueryRow(ctx, `SELECT count(*) FROM public.edges WHERE region=$1 AND rollout_group=$2 AND status IN ('ready','active') AND compromised_at IS NULL`, region, canaryGroup).Scan(&canaryCount); err != nil {
+			return nil, err
+		}
+	}
+	state := "active"
+	// The first snapshot must establish a stable baseline before canary rollout;
+	// otherwise non-canary edges have no last-known-good version to keep serving.
+	if canaryCount > 0 && activeErr == nil {
+		state = "canary"
+	}
+	if state == "active" {
+		if _, err = tx.Exec(ctx, `UPDATE public.config_snapshots SET rollout_state='superseded',updated_at=now() WHERE scope=$1 AND rollout_state='active'`, region); err != nil {
+			return nil, err
+		}
+	}
+	tag, err := tx.Exec(ctx, `UPDATE public.config_snapshots SET checksum=$3,signature=$4,object_key=$5,rollout_state=$6,updated_at=now() WHERE scope=$1 AND version=$2 AND rollout_state='building'`, region, record.Version, record.Checksum, record.Signature, record.ObjectKey, state)
 	if err != nil {
 		return nil, err
 	}
 	if tag.RowsAffected() != 1 {
 		return nil, fmt.Errorf("snapshot reservation not found")
 	}
-	rows, err := tx.Query(ctx, `DELETE FROM public.config_snapshots WHERE scope=$1 AND version NOT IN (SELECT version FROM public.config_snapshots WHERE scope=$1 ORDER BY version DESC LIMIT 50) RETURNING object_key`, region)
+	rolloutID, err := uuid.NewV7()
+	if err != nil {
+		return nil, err
+	}
+	var previousValue any
+	if previous != nil {
+		previousValue = *previous
+	}
+	if _, err = tx.Exec(ctx, `INSERT INTO public.snapshot_rollouts(id,region,version,previous_version,state,started_at,observation_until,finished_at,reason) VALUES($1,$2,$3,$4,$5,now(),now()+($6*interval '1 second'),CASE WHEN $5='active' THEN now() ELSE NULL END,CASE WHEN $5='active' THEN 'no configured canary edges' ELSE '' END)`, rolloutID, region, record.Version, previousValue, map[string]string{"active": "promoted", "canary": "canary"}[state], observationSeconds); err != nil {
+		return nil, err
+	}
+	rows, err := tx.Query(ctx, `DELETE FROM public.config_snapshots cs WHERE cs.scope=$1
+	  AND cs.created_at < now()-interval '30 days'
+	  AND cs.version NOT IN (SELECT version FROM public.config_snapshots WHERE scope=$1 ORDER BY version DESC LIMIT 50)
+	  AND cs.rollout_state NOT IN ('active','canary','building')
+	  AND NOT EXISTS (SELECT 1 FROM public.snapshot_rollouts r WHERE r.region=cs.scope AND r.previous_version=cs.version AND r.state='canary')
+  RETURNING object_key`, region)
 	if err != nil {
 		return nil, err
 	}
@@ -372,6 +552,178 @@ func (p PostgresRepository) Publish(ctx context.Context, region string, record R
 	}
 	rows.Close()
 	return old, tx.Commit(ctx)
+}
+
+// EvaluateCanaries promotes healthy candidates or aborts unhealthy ones. An
+// aborted candidate is returned so the worker can immediately publish a fresh-
+// version rollback using Builder.Rollback.
+func (p PostgresRepository) EvaluateCanaries(ctx context.Context, now time.Time) ([]RolloutResult, error) {
+	rows, err := p.Pool.Query(ctx, `SELECT region,version,coalesce(previous_version,0) FROM public.snapshot_rollouts WHERE state='canary' ORDER BY region,version`)
+	if err != nil {
+		return nil, err
+	}
+	type dueRollout struct {
+		region            string
+		version, previous uint64
+	}
+	var due []dueRollout
+	for rows.Next() {
+		var d dueRollout
+		if err = rows.Scan(&d.region, &d.version, &d.previous); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		due = append(due, d)
+	}
+	if err = rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+	results := make([]RolloutResult, 0, len(due))
+	for _, d := range due {
+		tx, beginErr := p.Pool.Begin(ctx)
+		if beginErr != nil {
+			return nil, beginErr
+		}
+		if _, err = tx.Exec(ctx, `SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended($1,0))`, d.region); err != nil {
+			_ = tx.Rollback(ctx)
+			return nil, err
+		}
+		var group string
+		var seconds int
+		var maxError, maxBlock, maxP99 float64
+		var until time.Time
+		var started time.Time
+		err = tx.QueryRow(ctx, `SELECT pol.canary_group,pol.observation_seconds,pol.max_error_rate,pol.max_block_rate,pol.max_p99_ms,r.started_at,r.observation_until FROM public.snapshot_rollouts r JOIN public.snapshot_rollout_policies pol ON pol.region=r.region WHERE r.region=$1 AND r.version=$2 AND r.state='canary' FOR UPDATE OF r`, d.region, d.version).Scan(&group, &seconds, &maxError, &maxBlock, &maxP99, &started, &until)
+		if err == pgx.ErrNoRows {
+			_ = tx.Rollback(ctx)
+			continue
+		}
+		if err != nil {
+			_ = tx.Rollback(ctx)
+			return nil, err
+		}
+		var o CanaryObservation
+		var errorRate, blockRate, p99 float64
+		err = tx.QueryRow(ctx, `SELECT count(*),
+	  count(*) FILTER (WHERE snapshot_version=$3 AND last_heartbeat_at >= GREATEST($4::timestamptz,$5::timestamptz-interval '60 seconds')),
+	  coalesce(max(CASE WHEN last_heartbeat ? 'error_rate' THEN (last_heartbeat->>'error_rate')::double precision ELSE 1 END) FILTER (WHERE last_heartbeat_at >= GREATEST($4::timestamptz,$5::timestamptz-interval '60 seconds')),0),
+	  coalesce(max(CASE WHEN last_heartbeat ? 'block_rate' THEN (last_heartbeat->>'block_rate')::double precision ELSE 1 END) FILTER (WHERE last_heartbeat_at >= GREATEST($4::timestamptz,$5::timestamptz-interval '60 seconds')),0),
+	  coalesce(max(CASE WHEN last_heartbeat ? 'p99_ms' THEN (last_heartbeat->>'p99_ms')::double precision ELSE 1e12 END) FILTER (WHERE last_heartbeat_at >= GREATEST($4::timestamptz,$5::timestamptz-interval '60 seconds')),0)
+FROM public.edges WHERE region=$1 AND rollout_group=$2 AND status IN ('ready','active') AND compromised_at IS NULL`, d.region, group, d.version, started, now).Scan(&o.EdgeCount, &o.Applied, &errorRate, &blockRate, &p99)
+		if err != nil {
+			_ = tx.Rollback(ctx)
+			return nil, err
+		}
+		o.ErrorRate, o.BlockRate, o.P99 = errorRate, blockRate, time.Duration(p99*float64(time.Millisecond))
+		policy := RolloutPolicy{CanaryGroup: group, ObservationWindow: time.Duration(seconds) * time.Second, MaxErrorRate: maxError, MaxBlockRate: maxBlock, MaxP99: time.Duration(maxP99 * float64(time.Millisecond))}
+		promote, reason := policy.ShouldPromote(now, until, o)
+		if !promote && reason == "observation window is still open" {
+			_ = tx.Rollback(ctx)
+			continue
+		}
+		state := RolloutAborted
+		snapshotState := "aborted"
+		if promote {
+			state = RolloutPromoted
+			snapshotState = "active"
+		}
+		if promote {
+			if _, err = tx.Exec(ctx, `UPDATE public.config_snapshots SET rollout_state='superseded',updated_at=$3 WHERE scope=$1 AND rollout_state='active' AND version<>$2`, d.region, d.version, now); err != nil {
+				_ = tx.Rollback(ctx)
+				return nil, err
+			}
+		}
+		if _, err = tx.Exec(ctx, `UPDATE public.config_snapshots SET rollout_state=$3,updated_at=$4 WHERE scope=$1 AND version=$2 AND rollout_state='canary'`, d.region, d.version, snapshotState, now); err != nil {
+			_ = tx.Rollback(ctx)
+			return nil, err
+		}
+		if _, err = tx.Exec(ctx, `UPDATE public.snapshot_rollouts SET state=$3,finished_at=$4,reason=$5,updated_at=$4 WHERE region=$1 AND version=$2 AND state='canary'`, d.region, d.version, string(state), now, reason); err != nil {
+			_ = tx.Rollback(ctx)
+			return nil, err
+		}
+		if err = tx.Commit(ctx); err != nil {
+			return nil, err
+		}
+		results = append(results, RolloutResult{Region: d.region, Version: d.version, PreviousVersion: d.previous, State: state, Reason: reason})
+	}
+	return results, nil
+}
+
+func (p PostgresRepository) RollbackSource(ctx context.Context, region string, failedVersion uint64) (Record, error) {
+	var previous uint64
+	err := p.Pool.QueryRow(ctx, `SELECT previous_version FROM public.snapshot_rollouts WHERE region=$1 AND version=$2 AND previous_version IS NOT NULL AND state IN ('canary','aborted','promoted') ORDER BY created_at DESC LIMIT 1`, region, failedVersion).Scan(&previous)
+	if err != nil {
+		return Record{}, err
+	}
+	var r Record
+	err = p.Pool.QueryRow(ctx, `SELECT version,coalesce(rollback_of,0),checksum,signature,object_key FROM public.config_snapshots WHERE scope=$1 AND version=$2`, region, previous).Scan(&r.Version, &r.RollbackOf, &r.Checksum, &r.Signature, &r.ObjectKey)
+	return r, err
+}
+
+func (p PostgresRepository) PublishRollback(ctx context.Context, region string, failedVersion uint64, record Record) ([]string, error) {
+	tx, err := p.Pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err = tx.Exec(ctx, `SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended($1,0))`, region); err != nil {
+		return nil, err
+	}
+	var current uint64
+	if err = tx.QueryRow(ctx, `SELECT version FROM public.config_snapshots WHERE scope=$1 AND rollout_state='active' ORDER BY version DESC LIMIT 1`, region).Scan(&current); err != nil && err != pgx.ErrNoRows {
+		return nil, err
+	}
+	if current >= record.Version {
+		return nil, ErrStaleBuild
+	}
+	if _, err = tx.Exec(ctx, `UPDATE public.config_snapshots SET rollout_state='superseded',updated_at=now() WHERE scope=$1 AND rollout_state IN ('active','canary')`, region); err != nil {
+		return nil, err
+	}
+	tag, err := tx.Exec(ctx, `UPDATE public.config_snapshots SET checksum=$3,signature=$4,object_key=$5,rollback_of=$6,rollout_state='active',updated_at=now() WHERE scope=$1 AND version=$2 AND rollout_state='building'`, region, record.Version, record.Checksum, record.Signature, record.ObjectKey, record.RollbackOf)
+	if err != nil {
+		return nil, err
+	}
+	if tag.RowsAffected() != 1 {
+		return nil, errors.New("rollback snapshot reservation not found")
+	}
+	if _, err = tx.Exec(ctx, `UPDATE public.snapshot_rollouts SET state='rolled_back',finished_at=now(),reason='published fresh-version rollback',updated_at=now() WHERE region=$1 AND version=$2 AND state IN ('canary','aborted','promoted')`, region, failedVersion); err != nil {
+		return nil, err
+	}
+	id, err := uuid.NewV7()
+	if err != nil {
+		return nil, err
+	}
+	if _, err = tx.Exec(ctx, `INSERT INTO public.snapshot_rollouts(id,region,version,previous_version,rollback_of,state,started_at,observation_until,finished_at,reason) VALUES($1,$2,$3,$4,$5,'rolled_back',now(),now(),now(),'rollback published')`, id, region, record.Version, current, record.RollbackOf); err != nil {
+		return nil, err
+	}
+	rows, err := tx.Query(ctx, `DELETE FROM public.config_snapshots cs WHERE cs.scope=$1
+	  AND cs.created_at < now()-interval '30 days'
+	  AND cs.version NOT IN (SELECT version FROM public.config_snapshots WHERE scope=$1 ORDER BY version DESC LIMIT 50)
+	  AND cs.rollout_state NOT IN ('active','canary','building')
+	  AND NOT EXISTS (SELECT 1 FROM public.snapshot_rollouts r WHERE r.region=cs.scope AND r.previous_version=cs.version AND r.state='canary')
+  RETURNING object_key`, region)
+	if err != nil {
+		return nil, err
+	}
+	var removed []string
+	for rows.Next() {
+		var key string
+		if err = rows.Scan(&key); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		if key != "" {
+			removed = append(removed, key)
+		}
+	}
+	if err = rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+	return removed, tx.Commit(ctx)
 }
 
 func (p PostgresRepository) Fail(ctx context.Context, region string, version uint64) error {

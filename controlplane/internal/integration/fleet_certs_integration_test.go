@@ -83,7 +83,7 @@ func TestFleetEnrollmentHeartbeatDNSAndCertificateRevocationIntegration(t *testi
 	}
 	first, cert1 := register(24 * time.Hour)
 	second, cert2 := register(24 * time.Hour)
-	good := fleet.Heartbeat{SnapshotVersion: 1, CPUPercent: 12.5, MemoryBytes: 1024, RPS: 10, ErrorRate: .01, P99Millis: 50}
+	good := fleet.Heartbeat{SnapshotVersion: 1, SnapshotAgeSeconds: 8, CPUPercent: 12.5, MemoryBytes: 1024, RPS: 10, ErrorRate: .01, BlockRate: .02, P99Millis: 50, CertificateExpiry: cert1.ExpiresAt, LogDropped: 3}
 	for i := 0; i < 3; i++ {
 		if err = service.Heartbeat(ctx, first.EdgeID, cert1.Serial, good); err != nil {
 			t.Fatalf("first edge heartbeat %d: %v", i, err)
@@ -101,6 +101,13 @@ func TestFleetEnrollmentHeartbeatDNSAndCertificateRevocationIntegration(t *testi
 	}
 	if firstState != "ready" || secondState != "ready" {
 		t.Fatalf("heartbeat states first=%s second=%s", firstState, secondState)
+	}
+	var age, rps, errorRate, blockRate, p99, certExpiry, logDropped string
+	if err = admin.QueryRow(ctx, `SELECT last_heartbeat->>'snapshot_age_seconds',last_heartbeat->>'rps',last_heartbeat->>'error_rate',last_heartbeat->>'block_rate',last_heartbeat->>'p99_ms',last_heartbeat->>'certificate_expiry',last_heartbeat->>'log_dropped' FROM public.edges WHERE id=$1`, first.EdgeID).Scan(&age, &rps, &errorRate, &blockRate, &p99, &certExpiry, &logDropped); err != nil {
+		t.Fatal(err)
+	}
+	if age != "8" || rps != "10" || errorRate != "0.01" || blockRate != "0.02" || p99 != "50" || certExpiry == "" || logDropped != "3" {
+		t.Fatalf("stored heartbeat does not preserve edge contract fields: age=%s rps=%s error=%s block=%s p99=%s cert_expiry=%s log_dropped=%s", age, rps, errorRate, blockRate, p99, certExpiry, logDropped)
 	}
 	dns := &fleet.FakeDNS{}
 	if err = service.SweepHealth(ctx, map[string]fleet.DNSProvider{"integration": dns}, time.Minute, 3, 1); err != nil {

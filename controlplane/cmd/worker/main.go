@@ -67,7 +67,10 @@ func run() error {
 	if err = secrets.Put(ctx, "snapshot-signing/"+keyID, private); err != nil {
 		return err
 	}
-	objects := snapshot.FileObjects{Root: env("SNAPSHOT_OBJECTS_DIR", "var/snapshots")}
+	objects, err := snapshotObjectsFromEnv(ctx)
+	if err != nil {
+		return err
+	}
 	region := env("SNAPSHOT_REGION", "local")
 	repository := snapshot.PostgresRepository{Pool: pool.Pool}
 	builder := &snapshot.Builder{
@@ -117,10 +120,72 @@ func run() error {
 				if n > 0 {
 					log.Printf("config outbox events published: count=%d", n)
 				}
+				emergencyCtx, emergencyCancel := context.WithTimeout(ctx, 3*time.Second)
+				emergencyCount, emergencyErr := repository.DispatchEmergency(emergencyCtx, nc, 100)
+				emergencyCancel()
+				if emergencyErr != nil {
+					log.Printf("emergency command dispatch failed: %q", emergencyErr.Error())
+				}
+				if emergencyCount > 0 {
+					log.Printf("emergency commands published: count=%d", emergencyCount)
+				}
+				deleteCtx, deleteCancel := context.WithTimeout(ctx, 5*time.Second)
+				deleted, deleteErr := repository.DispatchObjectDeletions(deleteCtx, objects, 100)
+				deleteCancel()
+				if deleteErr != nil {
+					log.Printf("snapshot object deletion retry failed: %q", deleteErr.Error())
+				}
+				if deleted > 0 {
+					log.Printf("snapshot objects deleted from retry queue: count=%d", deleted)
+				}
 			}
 		}
 	}()
 	triggers <- struct{}{} // Initial build reconciles the region after worker restarts.
+	go func() {
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case now := <-ticker.C:
+				rollouts, evaluateErr := repository.EvaluateCanaries(ctx, now.UTC())
+				if evaluateErr != nil {
+					log.Printf("snapshot canary evaluation failed: %q", evaluateErr.Error())
+					continue
+				}
+				for _, rollout := range rollouts {
+					switch rollout.State {
+					case snapshot.RolloutPromoted:
+						active, latestErr := repository.Latest(ctx, rollout.Region)
+						if latestErr == nil {
+							latestErr = snapshot.NotifyUpdated(nc, rollout.Region, active)
+						}
+						if latestErr != nil {
+							log.Printf("snapshot canary promotion notification failed: region=%q version=%d error=%q", rollout.Region, rollout.Version, latestErr.Error())
+						} else {
+							log.Printf("snapshot canary promoted: region=%q version=%d", rollout.Region, rollout.Version)
+						}
+					case snapshot.RolloutAborted:
+						log.Printf("snapshot canary aborted: region=%q version=%d reason=%q", rollout.Region, rollout.Version, rollout.Reason)
+						if rollout.PreviousVersion == 0 {
+							continue // No prior good content exists for a first rollout.
+						}
+						rolledBack, rollbackErr := builder.Rollback(ctx, rollout.Region, rollout.Version)
+						if rollbackErr == nil {
+							rollbackErr = snapshot.NotifyUpdated(nc, rollout.Region, rolledBack)
+						}
+						if rollbackErr != nil {
+							log.Printf("snapshot canary automatic rollback failed: region=%q version=%d error=%q", rollout.Region, rollout.Version, rollbackErr.Error())
+						} else {
+							log.Printf("snapshot canary automatically rolled back: region=%q failed_version=%d version=%d", rollout.Region, rollout.Version, rolledBack.Version)
+						}
+					}
+				}
+			}
+		}
+	}()
 	go func() {
 		err := snapshot.RunDebounced(ctx, triggers, 3*time.Second, func(buildCtx context.Context) error {
 			record, buildErr := builder.Build(buildCtx, region)
@@ -314,6 +379,29 @@ func run() error {
 		return ctx.Err()
 	}
 	return err
+}
+
+func snapshotObjectsFromEnv(ctx context.Context) (snapshot.Objects, error) {
+	switch env("SNAPSHOT_OBJECTS_BACKEND", "file") {
+	case "file":
+		return snapshot.FileObjects{Root: env("SNAPSHOT_OBJECTS_DIR", "var/snapshots")}, nil
+	case "s3":
+		allowHTTP := strings.EqualFold(os.Getenv("SNAPSHOT_S3_ALLOW_INSECURE_HTTP"), "true")
+		if allowHTTP && !strings.EqualFold(os.Getenv("APP_ENV"), "development") && !strings.EqualFold(os.Getenv("APP_ENV"), "test") {
+			return nil, errors.New("insecure snapshot S3 HTTP override is allowed only in development/test")
+		}
+		store, err := snapshot.NewS3Objects(ctx,
+			env("SNAPSHOT_S3_ENDPOINT", ""),
+			env("SNAPSHOT_S3_REGION", "us-east-1"),
+			env("SNAPSHOT_S3_BUCKET", "waf-snapshots"),
+			os.Getenv("S3_ACCESS_KEY"), os.Getenv("S3_SECRET_KEY"), allowHTTP)
+		if err != nil {
+			return nil, fmt.Errorf("configure snapshot S3 object store: %w", err)
+		}
+		return store, nil
+	default:
+		return nil, errors.New("SNAPSHOT_OBJECTS_BACKEND must be file or s3")
+	}
 }
 
 func validateWorkerBind(addr string, allowNetwork bool) error {

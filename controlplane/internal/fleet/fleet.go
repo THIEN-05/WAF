@@ -230,6 +230,7 @@ type Bootstrap struct {
 }
 type Registration struct {
 	EdgeID        uuid.UUID `json:"edge_id"`
+	Region        string    `json:"region"`
 	Certificate   string    `json:"certificate"`
 	CACertificate string    `json:"ca_certificate"`
 	Serial        string    `json:"serial"`
@@ -307,6 +308,10 @@ func (s Service) Register(ctx context.Context, token string, csrPEM, caPEM []byt
 	if err != nil {
 		return Registration{}, err
 	}
+	var region string
+	if err = tx.QueryRow(ctx, `SELECT region FROM public.edges WHERE id=$1`, edgeID).Scan(&region); err != nil {
+		return Registration{}, err
+	}
 	lifetime := s.CertificateLifetime
 	if lifetime <= 0 {
 		lifetime = 24 * time.Hour
@@ -324,7 +329,7 @@ func (s Service) Register(ctx context.Context, token string, csrPEM, caPEM []byt
 	if err = tx.Commit(ctx); err != nil {
 		return Registration{}, err
 	}
-	return Registration{EdgeID: edgeID, Certificate: string(certPEM), CACertificate: string(caPEM), Serial: serial, ExpiresAt: notAfter}, nil
+	return Registration{EdgeID: edgeID, Region: region, Certificate: string(certPEM), CACertificate: string(caPEM), Serial: serial, ExpiresAt: notAfter}, nil
 }
 
 // RenewCertificate rotates an edge leaf using its current mTLS identity. The previous
@@ -347,7 +352,8 @@ func (s Service) RenewCertificate(ctx context.Context, edgeID uuid.UUID, current
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	var state State
-	err = tx.QueryRow(ctx, `SELECT e.status FROM public.edge_certificates c JOIN public.edges e ON e.id=c.edge_id WHERE c.serial=$1 AND c.edge_id=$2 AND c.status='active' AND c.not_after>$3 AND e.compromised_at IS NULL FOR UPDATE OF c,e`, currentSerial, edgeID, s.now()).Scan(&state)
+	var region string
+	err = tx.QueryRow(ctx, `SELECT e.status,e.region FROM public.edge_certificates c JOIN public.edges e ON e.id=c.edge_id WHERE c.serial=$1 AND c.edge_id=$2 AND c.status='active' AND c.not_after>$3 AND e.compromised_at IS NULL FOR UPDATE OF c,e`, currentSerial, edgeID, s.now()).Scan(&state, &region)
 	if err != nil {
 		return Registration{}, ErrEdgeCertificateRejected
 	}
@@ -371,22 +377,25 @@ func (s Service) RenewCertificate(ctx context.Context, edgeID uuid.UUID, current
 	if err = tx.Commit(ctx); err != nil {
 		return Registration{}, err
 	}
-	return Registration{EdgeID: edgeID, Certificate: string(certPEM), CACertificate: string(caPEM), Serial: serial, ExpiresAt: notAfter}, nil
+	return Registration{EdgeID: edgeID, Region: region, Certificate: string(certPEM), CACertificate: string(caPEM), Serial: serial, ExpiresAt: notAfter}, nil
 }
 
 type Heartbeat struct {
-	SnapshotVersion    int64   `json:"snapshot_version"`
-	SnapshotAgeSeconds int64   `json:"snapshot_age_seconds"`
-	CPUPercent         float64 `json:"cpu_percent"`
-	MemoryBytes        uint64  `json:"memory_bytes"`
-	RPS                float64 `json:"rps"`
-	ErrorRate          float64 `json:"error_rate"`
-	P99Millis          float64 `json:"p99_ms"`
-	LogDropped         uint64  `json:"log_dropped"`
+	SnapshotVersion    int64     `json:"snapshot_version"`
+	SnapshotAgeSeconds int64     `json:"snapshot_age_seconds"`
+	SnapshotError      string    `json:"snapshot_error,omitempty"`
+	CPUPercent         float64   `json:"cpu_percent"`
+	MemoryBytes        uint64    `json:"memory_bytes"`
+	RPS                float64   `json:"rps"`
+	ErrorRate          float64   `json:"error_rate"`
+	BlockRate          float64   `json:"block_rate"`
+	P99Millis          float64   `json:"p99_ms"`
+	CertificateExpiry  time.Time `json:"certificate_expiry"`
+	LogDropped         uint64    `json:"log_dropped"`
 }
 
 func (h Heartbeat) Validate() error {
-	if h.SnapshotVersion < 0 || h.SnapshotAgeSeconds < 0 || h.CPUPercent < 0 || h.CPUPercent > 100 || h.RPS < 0 || h.ErrorRate < 0 || h.ErrorRate > 1 || h.P99Millis < 0 {
+	if h.SnapshotVersion < 0 || h.SnapshotAgeSeconds < 0 || h.CPUPercent < 0 || h.CPUPercent > 100 || h.RPS < 0 || h.ErrorRate < 0 || h.ErrorRate > 1 || h.BlockRate < 0 || h.BlockRate > 1 || h.P99Millis < 0 {
 		return errors.New("invalid heartbeat metrics")
 	}
 	return nil

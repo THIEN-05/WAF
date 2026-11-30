@@ -130,6 +130,7 @@ type ConfigSnapshot struct {
 	RolloutState string             `json:"rollout_state"`
 	CreatedAt    pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt    pgtype.Timestamptz `json:"updated_at"`
+	RollbackOf   pgtype.Int8        `json:"rollback_of"`
 }
 
 type Domain struct {
@@ -164,6 +165,7 @@ type Edge struct {
 	LastHeartbeat    []byte             `json:"last_heartbeat"`
 	CompromisedAt    pgtype.Timestamptz `json:"compromised_at"`
 	DecommissionedAt pgtype.Timestamptz `json:"decommissioned_at"`
+	RolloutGroup     string             `json:"rollout_group"`
 }
 
 type EdgeBootstrapToken struct {
@@ -187,6 +189,18 @@ type EdgeCertificate struct {
 type EdgeDnsWithdrawalLimit struct {
 	Region           string             `json:"region"`
 	LastWithdrawalAt pgtype.Timestamptz `json:"last_withdrawal_at"`
+}
+
+type EdgeEmergencyCommand struct {
+	ID          pgtype.UUID        `json:"id"`
+	Region      string             `json:"region"`
+	EdgeID      pgtype.UUID        `json:"edge_id"`
+	Nonce       string             `json:"nonce"`
+	ExpiresAt   pgtype.Timestamptz `json:"expires_at"`
+	Action      string             `json:"action"`
+	Command     []byte             `json:"command"`
+	PublishedAt pgtype.Timestamptz `json:"published_at"`
+	CreatedAt   pgtype.Timestamptz `json:"created_at"`
 }
 
 type EmailVerificationToken struct {
@@ -351,6 +365,40 @@ type Site struct {
 	DeletedAt pgtype.Timestamptz `json:"deleted_at"`
 	CreatedAt pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt pgtype.Timestamptz `json:"updated_at"`
+}
+
+type SnapshotObjectDeleteQueue struct {
+	ObjectKey   string             `json:"object_key"`
+	Attempts    int32              `json:"attempts"`
+	AvailableAt pgtype.Timestamptz `json:"available_at"`
+	LastError   string             `json:"last_error"`
+	CreatedAt   pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt   pgtype.Timestamptz `json:"updated_at"`
+}
+
+type SnapshotRollout struct {
+	ID               pgtype.UUID        `json:"id"`
+	Region           string             `json:"region"`
+	Version          int64              `json:"version"`
+	PreviousVersion  pgtype.Int8        `json:"previous_version"`
+	RollbackOf       pgtype.Int8        `json:"rollback_of"`
+	State            string             `json:"state"`
+	StartedAt        pgtype.Timestamptz `json:"started_at"`
+	ObservationUntil pgtype.Timestamptz `json:"observation_until"`
+	FinishedAt       pgtype.Timestamptz `json:"finished_at"`
+	Reason           string             `json:"reason"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
+}
+
+type SnapshotRolloutPolicy struct {
+	Region             string             `json:"region"`
+	CanaryGroup        string             `json:"canary_group"`
+	ObservationSeconds int32              `json:"observation_seconds"`
+	MaxErrorRate       float64            `json:"max_error_rate"`
+	MaxBlockRate       float64            `json:"max_block_rate"`
+	MaxP99Ms           float64            `json:"max_p99_ms"`
+	UpdatedAt          pgtype.Timestamptz `json:"updated_at"`
 }
 
 type Subscription struct {

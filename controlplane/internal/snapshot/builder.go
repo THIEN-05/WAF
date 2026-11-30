@@ -20,11 +20,21 @@ type Candidate struct {
 }
 
 type Record struct {
-	Version   uint64
-	Checksum  string
-	Signature []byte
-	ObjectKey string
-	Signed    []byte
+	Version    uint64
+	RollbackOf uint64
+	Checksum   string
+	Signature  []byte
+	ObjectKey  string
+	Signed     []byte
+}
+
+type EdgeSnapshotSelector interface {
+	LatestForEdge(context.Context, string, string) (Record, error)
+}
+
+type RollbackRepository interface {
+	RollbackSource(context.Context, string, uint64) (Record, error)
+	PublishRollback(context.Context, string, uint64, Record) ([]string, error)
 }
 
 // Repository owns the consistent configuration read and snapshot metadata transactions.
@@ -173,13 +183,88 @@ func (b *Builder) Build(ctx context.Context, region string) (Record, error) {
 	removed, err := b.Repository.Publish(ctx, region, record)
 	if err != nil {
 		_ = b.Repository.Fail(ctx, region, version)
-		_ = b.Objects.Delete(ctx, objectKey)
+		b.deleteObject(ctx, objectKey)
 		return Record{}, fmt.Errorf("publish snapshot metadata: %w", err)
 	}
 	for _, key := range removed {
-		_ = b.Objects.Delete(ctx, key)
+		b.deleteObject(ctx, key)
 	}
 	return record, nil
+}
+
+// Rollback publishes the content of the snapshot preceding failedVersion under a
+// newly reserved global version. It never moves the region pointer backwards.
+func (b *Builder) Rollback(ctx context.Context, region string, failedVersion uint64) (Record, error) {
+	if !validRegion(region) || b.Repository == nil || b.Objects == nil || b.Signer == nil {
+		return Record{}, errors.New("rollback requires a valid region, repository, object store, and signer")
+	}
+	repository, ok := b.Repository.(RollbackRepository)
+	if !ok {
+		return Record{}, errors.New("snapshot repository does not support rollback")
+	}
+	source, err := repository.RollbackSource(ctx, region, failedVersion)
+	if err != nil {
+		return Record{}, fmt.Errorf("load rollback source: %w", err)
+	}
+	rollbackOf := source.Version
+	raw, err := b.Objects.Get(ctx, source.ObjectKey)
+	if err != nil {
+		return Record{}, fmt.Errorf("load rollback source object: %w", err)
+	}
+	snapshot, err := wafcore.VerifySnapshot(raw, b.PublicKeys)
+	if err != nil {
+		return Record{}, fmt.Errorf("verify rollback source: %w", err)
+	}
+	version, err := b.Repository.Reserve(ctx, region)
+	if err != nil {
+		return Record{}, fmt.Errorf("reserve rollback version: %w", err)
+	}
+	snapshot.Version = version
+	now := time.Now
+	if b.Now != nil {
+		now = b.Now
+	}
+	snapshot.GeneratedAt = now().UTC()
+	signed, err := b.Signer.Sign(ctx, snapshot)
+	if err != nil {
+		_ = b.Repository.Fail(ctx, region, version)
+		return Record{}, fmt.Errorf("sign rollback snapshot: %w", err)
+	}
+	envelope, err := decodeSignedEnvelope(signed)
+	if err != nil {
+		_ = b.Repository.Fail(ctx, region, version)
+		return Record{}, err
+	}
+	objectKey := fmt.Sprintf("snapshots/%s/%d.json.gz", region, version)
+	if err = b.Objects.Put(ctx, objectKey, signed); err != nil {
+		_ = b.Repository.Fail(ctx, region, version)
+		return Record{}, fmt.Errorf("store rollback snapshot: %w", err)
+	}
+	record := Record{Version: version, RollbackOf: rollbackOf, Checksum: envelope.Checksum, Signature: mustHex(envelope.Signature), ObjectKey: objectKey, Signed: signed}
+	removed, err := repository.PublishRollback(ctx, region, failedVersion, record)
+	if err != nil {
+		b.deleteObject(ctx, objectKey)
+		_ = b.Repository.Fail(ctx, region, version)
+		return Record{}, fmt.Errorf("publish rollback snapshot: %w", err)
+	}
+	for _, key := range removed {
+		b.deleteObject(ctx, key)
+	}
+	return record, nil
+}
+
+func (b *Builder) deleteObject(ctx context.Context, key string) {
+	if err := b.Objects.Delete(ctx, key); err == nil {
+		return
+	} else if queue, ok := b.Repository.(interface {
+		EnqueueObjectDeletion(context.Context, string, error) error
+	}); ok {
+		if queue.EnqueueObjectDeletion(ctx, key, err) == nil {
+			b.warn("", "snapshot object deletion failed and was queued for retry")
+			return
+		}
+	}
+	b.warn("", "snapshot object deletion failed and could not be queued for retry")
 }
 
 func (b *Builder) warn(siteID, message string) {

@@ -69,6 +69,38 @@ func TestStartupSelfTestControlsReadiness(t *testing.T) {
 	}
 }
 
+func TestEmergencyHeartbeatWindowUsesObservedRequests(t *testing.T) {
+	e := New(siteSnapshot("active", "closed", "http://203.0.113.77:80", 1), "edge-test")
+	defer e.Close()
+	e.recordHeartbeat(heartbeatEvent{at: time.Now(), latency: 10 * time.Millisecond, status: 200})
+	e.recordHeartbeat(heartbeatEvent{at: time.Now(), latency: 90 * time.Millisecond, status: 503, blocked: true})
+	stats := e.HeartbeatStats(time.Minute)
+	if stats.RequestsPerSec <= 0 || stats.ErrorsPerSec <= 0 || stats.BlockRate != .5 || stats.P99 != 90*time.Millisecond {
+		t.Fatalf("heartbeat stats=%+v", stats)
+	}
+	if empty := e.HeartbeatStats(-1); empty.RequestsPerSec <= 0 {
+		t.Fatalf("default heartbeat window lost observations: %+v", empty)
+	}
+}
+
+func TestEmergencyUnderAttackAndDrainAffectRequestHandling(t *testing.T) {
+	e := New(siteSnapshot("active", "closed", "http://203.0.113.77:80", 1), "edge-test")
+	defer e.Close()
+	e.SetEmergencyUnderAttack(true)
+	attack := httptest.NewRecorder()
+	e.ServeHTTP(attack, httptest.NewRequest(http.MethodGet, "http://site.test/", nil))
+	if attack.Code != http.StatusForbidden {
+		t.Fatalf("under-attack status=%d, want challenge response", attack.Code)
+	}
+	e.SetEmergencyUnderAttack(false)
+	e.Drain()
+	drained := httptest.NewRecorder()
+	e.ServeHTTP(drained, httptest.NewRequest(http.MethodGet, "http://site.test/", nil))
+	if drained.Code != http.StatusServiceUnavailable {
+		t.Fatalf("drain status=%d, want 503", drained.Code)
+	}
+}
+
 func TestBotChallengeVerifyEndpointRequiresEntitlementAndRejectsReplay(t *testing.T) {
 	snap := siteSnapshot("active", "closed", "http://127.0.0.1:8080", 1)
 	snap.Sites[0].Bot = wafcore.BotConfig{Mode: "challenge", Threshold: 30, ChallengeDifficulty: 8}

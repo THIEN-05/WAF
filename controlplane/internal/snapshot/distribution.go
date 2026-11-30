@@ -44,7 +44,12 @@ func (h EdgeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "edge identity is not registered", http.StatusForbidden)
 		return
 	}
-	latest, err := h.Repository.Latest(r.Context(), region)
+	var latest Record
+	if selector, ok := h.Repository.(EdgeSnapshotSelector); ok {
+		latest, err = selector.LatestForEdge(r.Context(), registeredEdge, region)
+	} else {
+		latest, err = h.Repository.Latest(r.Context(), region)
+	}
 	if errors.Is(err, ErrNoSnapshot) {
 		http.Error(w, "snapshot unavailable", http.StatusServiceUnavailable)
 		return

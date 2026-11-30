@@ -127,6 +127,7 @@ func TestSnapshotOutboxNATSSigningAndMTLSEndpointIntegration(t *testing.T) {
 	}
 
 	region := "it-" + suffix
+	cleanup.region(region)
 	if _, err = admin.Exec(ctx, `DELETE FROM public.config_snapshots WHERE scope=$1`, region); err != nil {
 		t.Fatal(err)
 	}
@@ -425,6 +426,7 @@ func TestSnapshotWarnSiteIsolatedAndPersistedIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	region := "warn-" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	cleanup.region(region)
 	t.Cleanup(func() {
 		_, _ = admin.Exec(context.Background(), `DELETE FROM public.config_snapshots WHERE scope=$1`, region)
 	})
@@ -531,6 +533,7 @@ func TestSnapshotConcurrentReservationsAreGlobalAndStalePublishIsRejectedIntegra
 	cleanup := cleanupForTest(t, admin, redisClient)
 	worker := workerRolePool(t, ctx, admin, os.Getenv("DATABASE_URL"), cleanup)
 	region := "version-" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	cleanup.region(region)
 	t.Cleanup(func() {
 		_, _ = admin.Exec(context.Background(), `DELETE FROM public.config_snapshots WHERE scope=$1`, region)
 	})

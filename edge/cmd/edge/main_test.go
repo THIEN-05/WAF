@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/example/wafplatform/edge/internal/edgecore"
 	"github.com/example/wafplatform/pkg/wafcore"
 )
 
@@ -40,6 +41,24 @@ func TestLoadChallengesReadsConfiguredOperatorFile(t *testing.T) {
 	got, err := loadChallenges(path)
 	if err != nil || got["token"] != "proof" {
 		t.Fatalf("loadChallenges=%v err=%v", got, err)
+	}
+}
+
+func TestEmergencyDrainSignalIsIdempotent(t *testing.T) {
+	core := edgecore.New(nil, "drain-test")
+	defer core.Close()
+	drain := make(chan struct{})
+	actions := &edgeEmergencyActions{core: core, drain: drain}
+	if err := actions.Drain(); err != nil {
+		t.Fatal(err)
+	}
+	if err := actions.Drain(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-drain:
+	default:
+		t.Fatal("drain command did not notify HTTP server shutdown loop")
 	}
 }
 

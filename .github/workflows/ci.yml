@@ -199,6 +199,11 @@ jobs:
     runs-on: ubuntu-latest
     env:
       NATS_URL: nats://127.0.0.1:4222
+      SNAPSHOT_S3_ENDPOINT: http://127.0.0.1:8333
+      SNAPSHOT_S3_REGION: us-east-1
+      SNAPSHOT_S3_BUCKET: waf-snapshot-test
+      SNAPSHOT_S3_ACCESS_KEY: waf
+      SNAPSHOT_S3_SECRET_KEY: change-me-local
     services:
       postgres:
         image: postgres:18.0
@@ -237,6 +242,8 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+      - name: Start S3-compatible snapshot object store
+        run: docker compose -f deploy/docker-compose.yml --profile object-storage up -d --wait storage
       - name: Report PostgreSQL role and version
         run: go test -tags=integration -run '^TestIntegrationDatabaseIdentity$' -count=1 -v ./controlplane/internal/integration
         env:
@@ -288,3 +295,5 @@ jobs:
           REDIS_ADDR: 127.0.0.1:6379
           REDIS_PASSWORD: ""
           CP_INTEGRATION_REQUIRED: "1"
+      - if: always()
+        run: docker compose -f deploy/docker-compose.yml --profile object-storage down -v

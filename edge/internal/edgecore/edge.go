@@ -12,6 +12,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -53,6 +54,10 @@ type Edge struct {
 	underAttack     access.UnderAttack
 	rateLimiter     *ratelimit.Limiter
 	ready           atomic.Bool
+	draining        atomic.Bool
+	emergencyAttack *emergencyAttack
+	heartbeatMu     sync.Mutex
+	heartbeatEvents []heartbeatEvent
 	via             string
 	security        response.SecurityHeaders
 	poolFactory     func([]wafcore.Origin, string) *proxy.OriginPool
@@ -74,6 +79,56 @@ type runtimeConfig struct {
 	pipeline *pipeline.Pipeline
 }
 
+type heartbeatEvent struct {
+	at      time.Time
+	latency time.Duration
+	status  int
+	blocked bool
+}
+type HeartbeatStats struct {
+	RequestsPerSec, ErrorsPerSec, BlockRate float64
+	P99                                     time.Duration
+}
+
+// HeartbeatStats summarizes actual requests from the trailing window.
+func (e *Edge) HeartbeatStats(window time.Duration) HeartbeatStats {
+	if window <= 0 {
+		window = time.Minute
+	}
+	now := time.Now()
+	e.heartbeatMu.Lock()
+	defer e.heartbeatMu.Unlock()
+	cutoff := now.Add(-window)
+	first := 0
+	for first < len(e.heartbeatEvents) && e.heartbeatEvents[first].at.Before(cutoff) {
+		first++
+	}
+	if first > 0 {
+		e.heartbeatEvents = append([]heartbeatEvent(nil), e.heartbeatEvents[first:]...)
+	}
+	n := len(e.heartbeatEvents)
+	if n == 0 {
+		return HeartbeatStats{}
+	}
+	var errors, blocked int
+	latencies := make([]time.Duration, 0, n)
+	for _, item := range e.heartbeatEvents {
+		if item.status >= 500 {
+			errors++
+		}
+		if item.blocked {
+			blocked++
+		}
+		latencies = append(latencies, item.latency)
+	}
+	sort.Slice(latencies, func(i, j int) bool { return latencies[i] < latencies[j] })
+	idx := (99*n+99)/100 - 1
+	if idx < 0 {
+		idx = 0
+	}
+	return HeartbeatStats{RequestsPerSec: float64(n) / window.Seconds(), ErrorsPerSec: float64(errors) / window.Seconds(), BlockRate: float64(blocked) / float64(n), P99: latencies[idx]}
+}
+
 var fallbackRequestIDCounter atomic.Uint64
 
 func New(s *wafcore.Snapshot, via string) *Edge {
@@ -84,7 +139,8 @@ func New(s *wafcore.Snapshot, via string) *Edge {
 	e.botManager.Store(bot.NewChallengeManager(bot.StaticKeyRing{}))
 	e.banTable = access.NewBanTable(100_000, time.Now)
 	e.rateLimiter = ratelimit.NewLimiter(ratelimit.Config{})
-	e.underAttack = access.DisabledUnderAttack{}
+	e.emergencyAttack = &emergencyAttack{}
+	e.underAttack = e.emergencyAttack
 	managed, err := rulesets.LoadEmbedded(wafcore.DefaultLimits().MaxRegexBytes)
 	if err != nil {
 		panic(fmt.Errorf("load embedded managed WAF rules: %w", err))
@@ -120,6 +176,27 @@ func (e *Edge) Apply(s *wafcore.Snapshot) error {
 	return nil
 }
 func (e *Edge) SetReady(v bool) { e.ready.Store(v) }
+
+// EmergencyBanIP adds a bounded temporary ban to the same table used by the
+// access and rate-limit phases.
+func (e *Edge) EmergencyBanIP(ip net.IP, ttl time.Duration) error {
+	return e.banTable.Ban(ip, ttl)
+}
+
+// SetEmergencyUnderAttack toggles the emergency challenge policy atomically.
+func (e *Edge) SetEmergencyUnderAttack(enabled bool) { e.emergencyAttack.enabled.Store(enabled) }
+
+// Drain rejects new traffic while requests already in progress can finish.
+func (e *Edge) Drain() { e.draining.Store(true); e.ready.Store(false) }
+
+type emergencyAttack struct{ enabled atomic.Bool }
+
+func (a *emergencyAttack) Evaluate(*reqctx.RequestCtx) reqctx.Decision {
+	if a != nil && a.enabled.Load() {
+		return reqctx.Decision{Action: reqctx.ActionChallenge, RuleID: "emergency_under_attack", Phase: "access", Score: 0, Reason: "emergency under-attack mode"}
+	}
+	return reqctx.Decision{}
+}
 
 // SelfTest exercises site selection and every in-process request phase using
 // a synthetic benign request. Origin dialing remains covered by health checks.
@@ -338,12 +415,15 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx, span := otel.Tracer("waf/edge").Start(ctx, "edge.request", trace.WithSpanKind(trace.SpanKindServer), trace.WithAttributes(attribute.String("http.request.method", r.Method)))
 	r = r.WithContext(ctx)
 	tw := &trackingWriter{ResponseWriter: w}
+	var requestCtx *reqctx.RequestCtx
 	defer func() {
 		status := tw.status
 		if status == 0 {
 			status = http.StatusOK
 		}
 		e.promMetrics.ObserveRequest(r.Method, status)
+		blocked := requestCtx != nil && requestCtx.Decision().Terminal()
+		e.recordHeartbeat(heartbeatEvent{at: time.Now(), latency: time.Since(started), status: status, blocked: blocked})
 		span.SetAttributes(attribute.Int("http.response.status_code", status))
 		if tw.originAttempted && status >= 500 {
 			e.promMetrics.OriginError(status)
@@ -364,6 +444,10 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_, _ = tw.Write([]byte("ready\n"))
 		return
 	}
+	if e.draining.Load() {
+		http.Error(tw, "edge draining", http.StatusServiceUnavailable)
+		return
+	}
 	state := e.runtime.Load()
 	if state == nil || state.snapshot == nil {
 		http.Error(tw, "no snapshot", http.StatusServiceUnavailable)
@@ -373,6 +457,7 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	id := requestID()
 	clientIP := remoteIP(r.RemoteAddr)
 	c := reqctx.New(r, snap, id, clientIP)
+	requestCtx = c
 	defer reqctx.Release(c)
 	defer e.recordRequest(c, tw, started)
 	response.ApplyHeaders(tw.Header(), e.security)
@@ -477,6 +562,15 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if phase := e.botPhase.Load(); phase != nil && tw.status == http.StatusNotFound {
 		phase.RecordResponse(c.Site.ID, c.ClientIP, c.Path, tw.status)
 	}
+}
+
+func (e *Edge) recordHeartbeat(event heartbeatEvent) {
+	e.heartbeatMu.Lock()
+	defer e.heartbeatMu.Unlock()
+	if len(e.heartbeatEvents) >= 10000 {
+		e.heartbeatEvents = append([]heartbeatEvent(nil), e.heartbeatEvents[len(e.heartbeatEvents)-9999:]...)
+	}
+	e.heartbeatEvents = append(e.heartbeatEvents, event)
 }
 
 func writeAPIChallenge(w http.ResponseWriter, requestID string) {

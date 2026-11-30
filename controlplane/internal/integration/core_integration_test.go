@@ -80,15 +80,16 @@ func integrationDeps(t *testing.T) (context.Context, *pgxpool.Pool, *redis.Clien
 // It deliberately operates on the shared database after assertions finish, so -count
 // reruns exercise the same database without relying on it being empty.
 type integrationCleanup struct {
-	t       *testing.T
-	admin   *pgxpool.Pool
-	redis   *redis.Client
-	emails  []string
-	tenants []uuid.UUID
-	edges   []uuid.UUID
-	regions []string
-	issuers []string
-	roles   []cleanupRole
+	t          *testing.T
+	admin      *pgxpool.Pool
+	redis      *redis.Client
+	emails     []string
+	tenants    []uuid.UUID
+	edges      []uuid.UUID
+	regions    []string
+	objectKeys []string
+	issuers    []string
+	roles      []cleanupRole
 }
 
 type cleanupStatement struct {
@@ -110,6 +111,7 @@ func (c *integrationCleanup) email(email string)   { c.emails = append(c.emails,
 func (c *integrationCleanup) tenant(id uuid.UUID)  { c.tenants = append(c.tenants, id) }
 func (c *integrationCleanup) edge(id uuid.UUID)    { c.edges = append(c.edges, id) }
 func (c *integrationCleanup) region(region string) { c.regions = append(c.regions, region) }
+func (c *integrationCleanup) objectKey(key string) { c.objectKeys = append(c.objectKeys, key) }
 func (c *integrationCleanup) issuer(issuer string) { c.issuers = append(c.issuers, issuer) }
 func (c *integrationCleanup) role(name, group string) {
 	c.roles = append(c.roles, cleanupRole{name: name, group: group})
@@ -152,7 +154,7 @@ func (c *integrationCleanup) runWithRolesAndPool(includeRoles bool, execPool *pg
 			cleanupErrors = append(cleanupErrors, fmt.Errorf("cleanup lookup by test email %q: %w", email, err))
 		}
 	}
-	if len(users) == 0 && len(tenants) == 0 && len(c.edges) == 0 && len(c.regions) == 0 && len(c.issuers) == 0 && len(c.roles) == 0 {
+	if len(users) == 0 && len(tenants) == 0 && len(c.edges) == 0 && len(c.regions) == 0 && len(c.objectKeys) == 0 && len(c.issuers) == 0 && len(c.roles) == 0 {
 		if len(cleanupErrors) > 0 {
 			c.t.Errorf("integration fixture cleanup errors: %v", errors.Join(cleanupErrors...))
 		}
@@ -172,7 +174,7 @@ func (c *integrationCleanup) runWithRolesAndPool(includeRoles bool, execPool *pg
 	if !includeRoles {
 		roles = nil
 	}
-	statements := fixtureCleanupStatements(tenants, users, roles, cleanupFixtureKeys{edgeIDs: c.edges, regions: c.regions, issuers: c.issuers})
+	statements := fixtureCleanupStatements(tenants, users, roles, cleanupFixtureKeys{edgeIDs: c.edges, regions: c.regions, objectKeys: c.objectKeys, issuers: c.issuers})
 	for i, stmt := range statements {
 		sp := fmt.Sprintf("fixture_cleanup_%d", i)
 		if _, err := tx.Exec(ctx, "SAVEPOINT "+sp); err != nil {
@@ -198,9 +200,10 @@ func (c *integrationCleanup) runWithRolesAndPool(includeRoles bool, execPool *pg
 }
 
 type cleanupFixtureKeys struct {
-	edgeIDs []uuid.UUID
-	regions []string
-	issuers []string
+	edgeIDs    []uuid.UUID
+	regions    []string
+	objectKeys []string
+	issuers    []string
 }
 
 func fixtureCleanupStatements(tenants, users []uuid.UUID, roles []cleanupRole, keys ...cleanupFixtureKeys) []cleanupStatement {
@@ -209,6 +212,11 @@ func fixtureCleanupStatements(tenants, users []uuid.UUID, roles []cleanupRole, k
 		fixture = keys[0]
 	}
 	statements := []cleanupStatement{
+		{`DELETE FROM public.snapshot_object_delete_queue WHERE object_key=ANY($1::text[])`, []any{fixture.objectKeys}},
+		{`DELETE FROM public.edge_emergency_commands WHERE edge_id=ANY($1::uuid[])`, []any{fixture.edgeIDs}},
+		{`DELETE FROM public.snapshot_rollouts WHERE region=ANY($1::text[])`, []any{fixture.regions}},
+		{`DELETE FROM public.config_snapshots WHERE scope=ANY($1::text[])`, []any{fixture.regions}},
+		{`DELETE FROM public.snapshot_rollout_policies WHERE region=ANY($1::text[])`, []any{fixture.regions}},
 		{`DELETE FROM public.config_change_outbox WHERE tenant_id=ANY($1::uuid[])`, []any{tenants}},
 		{`DELETE FROM public.certificates WHERE tenant_id=ANY($1::uuid[])`, []any{tenants}},
 		{`DELETE FROM public.edge_bootstrap_tokens WHERE edge_id=ANY($1::uuid[])`, []any{fixture.edgeIDs}},
@@ -321,6 +329,10 @@ var cleanupTableCoverage = map[string]string{
 var cleanupGlobalTableAllowlist = map[string]string{
 	"plans":                            "shared product catalog; seeded globally and contains no fixture ownership key",
 	"config_snapshots":                 "global signed snapshot inventory; integration fixtures do not create snapshots",
+	"snapshot_rollout_policies":        "global per-region rollout configuration; worker-only and not tenant-owned",
+	"snapshot_rollouts":                "global snapshot state machine; worker-only rollout history",
+	"snapshot_object_delete_queue":     "worker-only durable retry queue; fixture rows are cleaned by tracked object key",
+	"edge_emergency_commands":          "signed edge command audit/dispatch queue; worker-only and cleaned by tracked edge UUID",
 	"edge_bootstrap_tokens":            "fleet bootstrap records are cleaned by tracked edge UUID in integration fixtures",
 	"edge_certificates":                "fleet certificates are cleaned by tracked edge UUID in integration fixtures",
 	"edge_dns_withdrawal_limits":       "fleet cooldown records are cleaned by tracked fixture region",
@@ -1521,6 +1533,10 @@ func TestPublicTableRLSAllowlist(t *testing.T) {
 	allow := map[string]string{
 		"plans":                            "globally readable product catalog; contains no tenant data",
 		"config_snapshots":                 "control-plane signed snapshot metadata, restricted by deployment grants",
+		"snapshot_rollout_policies":        "worker-only global canary policy; waf_api has no access",
+		"snapshot_rollouts":                "worker-only rollout state/history; waf_api has no access",
+		"snapshot_object_delete_queue":     "worker-only object deletion retries; waf_api has no access",
+		"edge_emergency_commands":          "worker-only signed command queue; waf_api has no access",
 		"edges":                            "fleet inventory accessible only to waf_worker",
 		"edge_certificates":                "edge certificate serial and revocation state accessible only to waf_worker",
 		"edge_bootstrap_tokens":            "hashed one-time credentials accessible only to waf_worker",
@@ -1581,6 +1597,16 @@ func TestPublicTableRLSAllowlist(t *testing.T) {
 	}
 	if !apiInsert || apiSelect || apiUpdate || apiDelete || !workerRead || !workerUpdate || workerPayloadUpdate || !workerInsert || workerDelete {
 		t.Fatalf("unexpected outbox grants: API insert/select/update/delete=%v/%v/%v/%v worker payload-read/published-update/payload-update/insert/delete=%v/%v/%v/%v/%v", apiInsert, apiSelect, apiUpdate, apiDelete, workerRead, workerUpdate, workerPayloadUpdate, workerInsert, workerDelete)
+	}
+	for _, table := range []string{"snapshot_rollout_policies", "snapshot_rollouts", "snapshot_object_delete_queue", "edge_emergency_commands"} {
+		var apiAccess, workerAccess bool
+		if err = pool.QueryRow(ctx, `SELECT has_table_privilege('waf_api',format('public.%I',$1::text),'SELECT') OR has_table_privilege('waf_api',format('public.%I',$1::text),'INSERT') OR has_table_privilege('waf_api',format('public.%I',$1::text),'UPDATE') OR has_table_privilege('waf_api',format('public.%I',$1::text),'DELETE'),
+  has_table_privilege('waf_worker',format('public.%I',$1::text),'SELECT') AND has_table_privilege('waf_worker',format('public.%I',$1::text),'INSERT') AND has_table_privilege('waf_worker',format('public.%I',$1::text),'UPDATE') AND has_table_privilege('waf_worker',format('public.%I',$1::text),'DELETE')`, table).Scan(&apiAccess, &workerAccess); err != nil {
+			t.Fatal(err)
+		}
+		if apiAccess || !workerAccess {
+			t.Errorf("unexpected rollout ACL on %s: waf_api_access=%v waf_worker_all=%v", table, apiAccess, workerAccess)
+		}
 	}
 }
 
