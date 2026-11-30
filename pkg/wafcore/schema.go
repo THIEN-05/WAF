@@ -157,9 +157,10 @@ type CacheConfig struct {
 }
 
 type SecretReferences struct {
-	ChallengeHMACKeyID  string            `json:"challenge_hmac_key_id,omitempty" yaml:"challenge_hmac_key_id,omitempty"`
-	OriginCredentialIDs []string          `json:"origin_credential_ids,omitempty" yaml:"origin_credential_ids,omitempty"`
-	Additional          map[string]string `json:"additional,omitempty" yaml:"additional,omitempty"`
+	ChallengeHMACKeyID          string            `json:"challenge_hmac_key_id,omitempty" yaml:"challenge_hmac_key_id,omitempty"`
+	PreviousChallengeHMACKeyIDs []string          `json:"previous_challenge_hmac_key_ids,omitempty" yaml:"previous_challenge_hmac_key_ids,omitempty"`
+	OriginCredentialIDs         []string          `json:"origin_credential_ids,omitempty" yaml:"origin_credential_ids,omitempty"`
+	Additional                  map[string]string `json:"additional,omitempty" yaml:"additional,omitempty"`
 }
 
 // Validate returns actionable, site-scoped schema errors. Secret values never belong in a snapshot.

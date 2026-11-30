@@ -18,6 +18,28 @@ import (
 	"github.com/google/uuid"
 )
 
+func TestSigningKeyIsReadFromStoreAfterInitialProvisioning(t *testing.T) {
+	ctx := context.Background()
+	store := secret.NewMemory()
+	public, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := loadOrProvisionSigningKey(ctx, store, "cp-1", private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clear(first)
+	second, err := loadOrProvisionSigningKey(ctx, store, "cp-1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clear(second)
+	if !bytes.Equal(second, private) || !bytes.Equal(ed25519.PrivateKey(second).Public().(ed25519.PublicKey), public) {
+		t.Fatal("persisted signing key was not reused")
+	}
+}
+
 func TestDevelopmentEdgeCAUsesSecretStoreAndReturnsOnlyCertificate(t *testing.T) {
 	store := secret.NewMemory()
 	authority, caPEM, err := loadEdgeAuthority(context.Background(), nil, "", "development", store)

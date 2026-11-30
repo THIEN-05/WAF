@@ -415,15 +415,14 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx, span := otel.Tracer("waf/edge").Start(ctx, "edge.request", trace.WithSpanKind(trace.SpanKindServer), trace.WithAttributes(attribute.String("http.request.method", r.Method)))
 	r = r.WithContext(ctx)
 	tw := &trackingWriter{ResponseWriter: w}
-	var requestCtx *reqctx.RequestCtx
+	var heartbeatBlocked bool
 	defer func() {
 		status := tw.status
 		if status == 0 {
 			status = http.StatusOK
 		}
 		e.promMetrics.ObserveRequest(r.Method, status)
-		blocked := requestCtx != nil && requestCtx.Decision().Terminal()
-		e.recordHeartbeat(heartbeatEvent{at: time.Now(), latency: time.Since(started), status: status, blocked: blocked})
+		e.recordHeartbeat(heartbeatEvent{at: time.Now(), latency: time.Since(started), status: status, blocked: heartbeatBlocked})
 		span.SetAttributes(attribute.Int("http.response.status_code", status))
 		if tw.originAttempted && status >= 500 {
 			e.promMetrics.OriginError(status)
@@ -457,7 +456,6 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	id := requestID()
 	clientIP := remoteIP(r.RemoteAddr)
 	c := reqctx.New(r, snap, id, clientIP)
-	requestCtx = c
 	defer reqctx.Release(c)
 	defer e.recordRequest(c, tw, started)
 	response.ApplyHeaders(tw.Header(), e.security)
@@ -508,6 +506,7 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}()
 		}
 		decision = requestPipeline.Run(c)
+		heartbeatBlocked = decision.Terminal()
 	}()
 	if decision.Terminal() {
 		e.promMetrics.BlockedGroup(decision.Phase)

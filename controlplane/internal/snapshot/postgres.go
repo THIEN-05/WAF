@@ -334,15 +334,17 @@ func (p PostgresRepository) loadSite(ctx context.Context, tx pgx.Tx, id, tenantI
 	if err == nil {
 		var botSettings struct {
 			wafcore.BotConfig
-			ChallengeHMACKeyID  string            `json:"challenge_hmac_key_id"`
-			OriginCredentialIDs []string          `json:"origin_credential_ids"`
-			Additional          map[string]string `json:"additional_secrets"`
+			ChallengeHMACKeyID          string            `json:"challenge_hmac_key_id"`
+			PreviousChallengeHMACKeyIDs []string          `json:"previous_challenge_hmac_key_ids"`
+			OriginCredentialIDs         []string          `json:"origin_credential_ids"`
+			Additional                  map[string]string `json:"additional_secrets"`
 		}
 		if err = json.Unmarshal([]byte(botJSON), &botSettings); err != nil {
 			return site, fmt.Errorf("decode bot settings: %w", err)
 		}
 		site.Bot = botSettings.BotConfig
 		site.Secrets.ChallengeHMACKeyID = botSettings.ChallengeHMACKeyID
+		site.Secrets.PreviousChallengeHMACKeyIDs = botSettings.PreviousChallengeHMACKeyIDs
 		site.Secrets.OriginCredentialIDs = botSettings.OriginCredentialIDs
 		site.Secrets.Additional = botSettings.Additional
 	}

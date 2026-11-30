@@ -59,12 +59,17 @@ func run() error {
 	}
 	defer nc.Close()
 	keyID := env("SNAPSHOT_SIGNING_KEY_ID", "cp-1")
-	private, err := privateKey(os.Getenv("SNAPSHOT_SIGNING_PRIVATE_KEY"))
+	secrets, err := workerSecretStore(ctx)
 	if err != nil {
 		return err
 	}
-	secrets := secret.NewMemory()
-	if err = secrets.Put(ctx, "snapshot-signing/"+keyID, private); err != nil {
+	initialSigningKey, err := readInitialSnapshotSigningKey(os.Getenv("SNAPSHOT_SIGNING_PRIVATE_KEY_FILE"))
+	if err != nil {
+		return err
+	}
+	defer clear(initialSigningKey)
+	private, err := loadOrProvisionSigningKey(ctx, secrets, keyID, initialSigningKey)
+	if err != nil {
 		return err
 	}
 	objects, err := snapshotObjectsFromEnv(ctx)
@@ -227,8 +232,7 @@ func run() error {
 			return fmt.Errorf("read edge signing CA certificate: %w", err)
 		}
 	}
-	caStore := secret.NewMemory()
-	caAuthority, caPEM, err := loadEdgeAuthority(ctx, caCertificatePEM, os.Getenv("EDGE_CA_KEY_FILE"), os.Getenv("APP_ENV"), caStore)
+	caAuthority, caPEM, err := loadEdgeAuthority(ctx, caCertificatePEM, os.Getenv("EDGE_CA_KEY_FILE"), os.Getenv("APP_ENV"), secrets)
 	if err != nil {
 		return err
 	}
@@ -249,6 +253,7 @@ func run() error {
 		_, _ = w.Write([]byte("ok\n"))
 	})
 	mux.Handle("GET /internal/snapshot", snapshot.EdgeHandler{Repository: repository, Objects: objects, Resolver: repository})
+	mux.Handle("GET /v1/edges/{edgeID}/secrets", snapshot.EdgeSecretsHandler{Repository: repository, Objects: objects, Secrets: secrets, PublicKeys: builder.PublicKeys})
 	fleetService := fleet.Service{Pool: pool.Pool, CA: caAuthority}
 	mux.HandleFunc("POST /internal/edges/register", func(w http.ResponseWriter, r *http.Request) {
 		if r.TLS == nil {
@@ -379,6 +384,197 @@ func run() error {
 		return ctx.Err()
 	}
 	return err
+}
+
+func workerSecretStore(ctx context.Context) (secret.Store, error) {
+	dir, keyPath, keyringPath := strings.TrimSpace(os.Getenv("SECRET_STORE_DIR")), strings.TrimSpace(os.Getenv("SECRET_STORE_MASTER_KEY_FILE")), strings.TrimSpace(os.Getenv("SECRET_STORE_MASTER_KEYS_FILE"))
+	if dir == "" && keyPath == "" && keyringPath == "" {
+		if strings.EqualFold(os.Getenv("APP_ENV"), "production") {
+			return nil, errors.New("production requires a durable SecretStore; configure SECRET_STORE_DIR and SECRET_STORE_MASTER_KEY_FILE")
+		}
+		store := secret.NewMemory()
+		if err := importEdgeSecrets(ctx, store, strings.TrimSpace(os.Getenv("EDGE_SECRET_IMPORT_FILE"))); err != nil {
+			return nil, err
+		}
+		return store, nil
+	}
+	if dir == "" || (keyPath == "") == (keyringPath == "") {
+		return nil, errors.New("configure SECRET_STORE_DIR with exactly one of SECRET_STORE_MASTER_KEY_FILE or SECRET_STORE_MASTER_KEYS_FILE")
+	}
+	if err := requireOutsideRepository(dir); err != nil {
+		return nil, err
+	}
+	activeKeyID, masterKeys, err := readSecretStoreKeys(keyPath, keyringPath)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		for _, key := range masterKeys {
+			clear(key)
+		}
+	}()
+	store, err := secret.NewEncryptedFileStoreWithKeyring(dir, activeKeyID, masterKeys)
+	if err != nil {
+		return nil, fmt.Errorf("configure encrypted SecretStore: %w", err)
+	}
+	if err = importEdgeSecrets(ctx, store, strings.TrimSpace(os.Getenv("EDGE_SECRET_IMPORT_FILE"))); err != nil {
+		return nil, err
+	}
+	return store, nil
+}
+
+func readSecretStoreKeys(singleKeyPath, keyringPath string) (string, map[string][]byte, error) {
+	if singleKeyPath != "" {
+		masterKey, err := readPrivateCAKeyFile(singleKeyPath)
+		if err != nil {
+			return "", nil, fmt.Errorf("read SecretStore master key: %w", err)
+		}
+		if len(masterKey) != 32 {
+			clear(masterKey)
+			return "", nil, errors.New("SecretStore master key file must contain exactly 32 raw bytes")
+		}
+		return "v1", map[string][]byte{"v1": masterKey}, nil
+	}
+	raw, err := readPrivateCAKeyFile(keyringPath)
+	if err != nil {
+		return "", nil, fmt.Errorf("read SecretStore master keyring: %w", err)
+	}
+	defer clear(raw)
+	if len(raw) > 64<<10 {
+		return "", nil, errors.New("SecretStore master keyring exceeds 64 KiB")
+	}
+	var encoded struct {
+		Active string            `json:"active_key_id"`
+		Keys   map[string]string `json:"keys"`
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if err = decoder.Decode(&encoded); err != nil || encoded.Active == "" || len(encoded.Keys) == 0 || len(encoded.Keys) > 8 {
+		return "", nil, errors.New("SecretStore master keyring file is invalid")
+	}
+	keys := make(map[string][]byte, len(encoded.Keys))
+	for keyID, value := range encoded.Keys {
+		key, decodeErr := base64.StdEncoding.DecodeString(value)
+		if decodeErr != nil || len(key) != 32 {
+			clear(key)
+			for _, previous := range keys {
+				clear(previous)
+			}
+			return "", nil, errors.New("SecretStore master keyring contains an invalid key")
+		}
+		keys[keyID] = key
+	}
+	if _, ok := keys[encoded.Active]; !ok {
+		for _, key := range keys {
+			clear(key)
+		}
+		return "", nil, errors.New("SecretStore active key id is not present in keyring")
+	}
+	return encoded.Active, keys, nil
+}
+
+func loadOrProvisionSigningKey(ctx context.Context, store secret.Store, keyID string, initial ed25519.PrivateKey) (ed25519.PrivateKey, error) {
+	if keyID == "" || store == nil {
+		return nil, errors.New("snapshot signing key store and kid are required")
+	}
+	ref := "snapshot-signing/" + keyID
+	stored, err := store.Get(ctx, ref)
+	if err == nil {
+		defer clear(stored)
+		if len(stored) != ed25519.PrivateKeySize {
+			return nil, errors.New("stored snapshot signing key has invalid length")
+		}
+		return append(ed25519.PrivateKey(nil), stored...), nil
+	}
+	if !errors.Is(err, secret.ErrNotFound) {
+		return nil, errors.New("load snapshot signing key from SecretStore")
+	}
+	if len(initial) != ed25519.PrivateKeySize {
+		return nil, errors.New("snapshot signing key is absent from SecretStore; provide SNAPSHOT_SIGNING_PRIVATE_KEY_FILE once for initialization")
+	}
+	private := append(ed25519.PrivateKey(nil), initial...)
+	if err = store.Put(ctx, ref, private); err != nil {
+		clear(private)
+		return nil, errors.New("persist snapshot signing key in SecretStore")
+	}
+	return private, nil
+}
+
+func readInitialSnapshotSigningKey(path string) (ed25519.PrivateKey, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, nil
+	}
+	raw, err := readPrivateCAKeyFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read protected initial snapshot signing key: %w", err)
+	}
+	defer clear(raw)
+	key, err := privateKey(strings.TrimSpace(string(raw)))
+	if err != nil {
+		return nil, errors.New("initial snapshot signing key file must contain a base64 encoded Ed25519 private key")
+	}
+	return key, nil
+}
+
+func importEdgeSecrets(ctx context.Context, store secret.Store, path string) error {
+	if path == "" {
+		return nil
+	}
+	raw, err := readPrivateCAKeyFile(path)
+	if err != nil {
+		return fmt.Errorf("read protected edge secret import file: %w", err)
+	}
+	defer clear(raw)
+	if len(raw) > 1<<20 {
+		return errors.New("edge secret import file exceeds 1 MiB")
+	}
+	var values map[string]string
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if err = decoder.Decode(&values); err != nil || len(values) > 2048 {
+		return errors.New("edge secret import file is invalid")
+	}
+	for ref, encoded := range values {
+		if ref == "" || len(ref) > 128 {
+			return errors.New("edge secret import reference is invalid")
+		}
+		value, decodeErr := base64.StdEncoding.DecodeString(encoded)
+		if decodeErr != nil || len(value) == 0 || len(value) > 64<<10 {
+			clear(value)
+			return errors.New("edge secret import value is invalid")
+		}
+		putErr := store.Put(ctx, "edge-secret/"+ref, value)
+		clear(value)
+		if putErr != nil {
+			return errors.New("persist edge secret in SecretStore")
+		}
+	}
+	return nil
+}
+
+func requireOutsideRepository(path string) error {
+	absolute, err := filepath.Abs(path)
+	if err != nil {
+		return errors.New("resolve SecretStore path")
+	}
+	// #nosec G703 -- operator-configured path is canonicalized and checked against the repository before secrets are stored.
+	if err = os.MkdirAll(absolute, 0700); err != nil {
+		return errors.New("create SecretStore directory")
+	}
+	absolute, err = filepath.EvalSymlinks(absolute)
+	if err != nil {
+		return errors.New("resolve SecretStore directory")
+	}
+	if root := repositoryRoot(); root != "" {
+		root, rootErr := filepath.EvalSymlinks(root)
+		if rootErr == nil {
+			relative, relErr := filepath.Rel(root, absolute)
+			if relErr == nil && (relative == "." || (relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator)))) {
+				return errors.New("SecretStore directory must be outside the repository")
+			}
+		}
+	}
+	return nil
 }
 
 func snapshotObjectsFromEnv(ctx context.Context) (snapshot.Objects, error) {
@@ -566,20 +762,20 @@ func readConfiguredFile(path string) ([]byte, error) {
 
 func privateKey(encoded string) (ed25519.PrivateKey, error) {
 	if strings.TrimSpace(encoded) == "" {
-		return nil, errors.New("SNAPSHOT_SIGNING_PRIVATE_KEY is required")
+		return nil, errors.New("snapshot signing key input is required")
 	}
 	raw, err := base64.RawStdEncoding.DecodeString(encoded)
 	if err != nil {
 		raw, err = base64.StdEncoding.DecodeString(encoded)
 	}
 	if err != nil {
-		return nil, errors.New("SNAPSHOT_SIGNING_PRIVATE_KEY must be base64 encoded")
+		return nil, errors.New("snapshot signing key must be base64 encoded")
 	}
 	if len(raw) == ed25519.SeedSize {
 		return ed25519.NewKeyFromSeed(raw), nil
 	}
 	if len(raw) != ed25519.PrivateKeySize {
-		return nil, errors.New("SNAPSHOT_SIGNING_PRIVATE_KEY has invalid length")
+		return nil, errors.New("snapshot signing key has invalid length")
 	}
 	return ed25519.PrivateKey(raw), nil
 }

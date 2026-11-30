@@ -31,6 +31,7 @@ import (
 	"github.com/example/wafplatform/edge/internal/telemetry"
 	"github.com/example/wafplatform/pkg/server"
 	"github.com/example/wafplatform/pkg/wafcore"
+	"github.com/redis/go-redis/v9"
 	"gopkg.in/yaml.v3"
 )
 
@@ -179,6 +180,7 @@ func run() error {
 	var cpNotifier configsync.Notifier
 	var commandVerifier *configsync.CommandVerifier
 	var emergencyHandler configsync.EmergencyHandler
+	var emergencyReplayRedis *redis.Client
 	drainSignal := make(chan struct{})
 	cpSecretsReady := false
 	if cpURL != "" {
@@ -215,13 +217,39 @@ func run() error {
 			if len(emergencyKeys) == 0 {
 				return errors.New("EDGE_EMERGENCY_PUBLIC_KEYS or EDGE_EMERGENCY_PUBLIC_KEYS_FILE is required with edge NATS")
 			}
-			noncePath := strings.TrimSpace(os.Getenv("EDGE_EMERGENCY_NONCE_STORE"))
-			if noncePath == "" {
-				return errors.New("EDGE_EMERGENCY_NONCE_STORE is required with edge NATS")
-			}
-			nonceStore, storeErr := configsync.NewFileNonceStore(noncePath, 10000)
-			if storeErr != nil {
-				return fmt.Errorf("configure emergency replay store: %w", storeErr)
+			var nonceStore configsync.NonceStore
+			var storeErr error
+			if redisURL := strings.TrimSpace(os.Getenv("EDGE_EMERGENCY_NONCE_REDIS_URL")); redisURL != "" {
+				options, parseErr := redis.ParseURL(redisURL)
+				if parseErr != nil {
+					return errors.New("invalid EDGE_EMERGENCY_NONCE_REDIS_URL")
+				}
+				options.ReadTimeout, options.WriteTimeout = time.Second, time.Second
+				emergencyReplayRedis = redis.NewClient(options)
+				pingCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				pingErr := emergencyReplayRedis.Ping(pingCtx).Err()
+				cancel()
+				if pingErr != nil {
+					_ = emergencyReplayRedis.Close()
+					return errors.New("shared emergency replay Redis is unavailable")
+				}
+				defer func() { _ = emergencyReplayRedis.Close() }()
+				nonceStore, storeErr = configsync.NewRedisNonceStore(emergencyReplayRedis, "waf:edge-emergency:nonce")
+				if storeErr != nil {
+					return fmt.Errorf("configure shared emergency replay store: %w", storeErr)
+				}
+			} else {
+				if strings.EqualFold(os.Getenv("EDGE_ENV"), "production") {
+					return errors.New("production emergency commands require EDGE_EMERGENCY_NONCE_REDIS_URL for shared replay protection")
+				}
+				noncePath := strings.TrimSpace(os.Getenv("EDGE_EMERGENCY_NONCE_STORE"))
+				if noncePath == "" {
+					return errors.New("EDGE_EMERGENCY_NONCE_STORE is required with edge NATS")
+				}
+				nonceStore, storeErr = configsync.NewFileNonceStore(noncePath, 10000)
+				if storeErr != nil {
+					return fmt.Errorf("configure emergency replay store: %w", storeErr)
+				}
 			}
 			commandVerifier = configsync.NewCommandVerifierWithStore(emergencyKeys, 10000, time.Now, nonceStore)
 			actions := &edgeEmergencyActions{core: core, tokens: challengeTokens, drain: drainSignal}
@@ -584,6 +612,13 @@ func (i edgeSnapshotInstaller) applyChallengeKeys(snapshot *wafcore.Snapshot) er
 		keys[id] = key
 		if active == "" {
 			active = id
+		}
+		for _, previousID := range site.Secrets.PreviousChallengeHMACKeyIDs {
+			previousKey, previousOK := i.secrets.Secret(previousID)
+			if !previousOK || len(previousKey) < 32 {
+				return fmt.Errorf("snapshot previous challenge key %q was not provisioned over mTLS", previousID)
+			}
+			keys[previousID] = previousKey
 		}
 	}
 	i.core.SetBotChallengeKeys(bot.StaticKeyRing{Active: active, Keys: keys})

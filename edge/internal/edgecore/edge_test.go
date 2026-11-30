@@ -83,6 +83,31 @@ func TestEmergencyHeartbeatWindowUsesObservedRequests(t *testing.T) {
 	}
 }
 
+func TestCanaryHeartbeatMetricsComeFromProcessedEdgeTraffic(t *testing.T) {
+	e := New(siteSnapshot("active", "closed", "http://203.0.113.77:80", 1), "canary-traffic")
+	defer e.Close()
+	for i := 0; i < 20; i++ {
+		e.SetEmergencyUnderAttack(i >= 10)
+		request := httptest.NewRequest(http.MethodGet, "http://site.test/catalog", nil)
+		response := httptest.NewRecorder()
+		e.ServeHTTP(response, request)
+		if i < 10 && response.Code == http.StatusForbidden {
+			t.Fatalf("clean traffic request %d unexpectedly blocked", i)
+		}
+		if i >= 10 && response.Code != http.StatusForbidden {
+			t.Fatalf("under-attack request %d status=%d, want challenge", i, response.Code)
+		}
+	}
+	stats := e.HeartbeatStats(time.Minute)
+	if stats.RequestsPerSec <= 0 || stats.BlockRate < .49 || stats.BlockRate > .51 || stats.ErrorsPerSec <= 0 || stats.P99 <= 0 {
+		t.Fatalf("heartbeat did not reflect processed canary traffic: %+v", stats)
+	}
+	observedErrorRate := stats.ErrorsPerSec / stats.RequestsPerSec
+	if observedErrorRate < .49 || observedErrorRate > .51 {
+		t.Fatalf("error rate from observed traffic=%f, want about .5", observedErrorRate)
+	}
+}
+
 func TestEmergencyUnderAttackAndDrainAffectRequestHandling(t *testing.T) {
 	e := New(siteSnapshot("active", "closed", "http://203.0.113.77:80", 1), "edge-test")
 	defer e.Close()

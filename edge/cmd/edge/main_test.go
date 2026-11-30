@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/example/wafplatform/edge/internal/configsync"
 	"github.com/example/wafplatform/edge/internal/edgecore"
 	"github.com/example/wafplatform/pkg/wafcore"
 )
@@ -30,6 +31,22 @@ func TestLoadSampleYAMLSnapshotNeedsExplicitDevelopmentFlag(t *testing.T) {
 	}
 	if snapshot.Version != 1842 || len(snapshot.Sites) != 1 || snapshot.Sites[0].ID != "site_001" {
 		t.Fatalf("unexpected sample snapshot: %#v", snapshot)
+	}
+}
+
+func TestSnapshotInstallerKeepsPreviousChallengeKeysDuringRotation(t *testing.T) {
+	core := edgecore.New(nil, "rotation")
+	defer core.Close()
+	secrets := configsync.NewMemorySecrets()
+	if err := secrets.Replace(configsync.SecretBundle{Values: map[string][]byte{
+		"challenge-v1": []byte(strings.Repeat("a", 32)),
+		"challenge-v2": []byte(strings.Repeat("b", 32)),
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	snap := &wafcore.Snapshot{SchemaVersion: 1, Version: 2, GeneratedAt: time.Now().UTC(), Global: wafcore.GlobalConfig{ManagedRuleset: "test"}, Sites: []wafcore.Site{{ID: "site", TenantID: "tenant", Status: "active", Plan: "enterprise", Domains: []string{"site.test"}, Origins: []wafcore.Origin{{URL: "https://origin.test", Weight: 1, TLSVerify: true}}, FailMode: "open", WAF: wafcore.WAFConfig{Mode: "monitor", Sensitivity: "medium", BodyLimitKB: 64}, Entitlements: wafcore.Entitlements{BotJSChallenge: true}, Bot: wafcore.BotConfig{Mode: "challenge"}, Secrets: wafcore.SecretReferences{ChallengeHMACKeyID: "challenge-v2", PreviousChallengeHMACKeyIDs: []string{"challenge-v1"}}}}}
+	if err := (edgeSnapshotInstaller{core: core, secrets: secrets}).Apply(snap); err != nil {
+		t.Fatalf("rotation snapshot should retain current and previous key: %v", err)
 	}
 }
 
