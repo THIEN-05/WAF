@@ -539,6 +539,11 @@ func seedCleanupFixture(t *testing.T, ctx context.Context, admin *pgxpool.Pool, 
 	if _, _, err = authSvc.CreateTOTP(ctx, userID); err != nil {
 		t.Fatal(err)
 	}
+	// This fixture creates an API key, so give it the plan entitlement required
+	// by the production API-key guard.
+	if _, err = admin.Exec(ctx, `UPDATE public.subscriptions SET plan_id=(SELECT id FROM public.plans WHERE code='business') WHERE tenant_id=$1 AND status='active'`, tenantID); err != nil {
+		t.Fatalf("upgrade cleanup fixture plan: %v", err)
+	}
 	sites := site.Service{Pool: app}
 	createdSite, err := sites.Create(ctx, tenantID, userID, "cleanup-site-"+uuid.NewString())
 	if err != nil {
@@ -1128,6 +1133,9 @@ func TestAuthCredentialIsolationAndDefinerHardening(t *testing.T) {
 	if err := admin.QueryRow(ctx, `SELECT id FROM public.users WHERE email=$1`, emailB).Scan(&userB); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := admin.Exec(ctx, `UPDATE public.subscriptions SET plan_id=(SELECT id FROM public.plans WHERE code='business') WHERE tenant_id=(SELECT default_tenant_id FROM public.users WHERE id=$1) AND status='active'`, userA); err != nil {
+		t.Fatalf("upgrade API-key fixture plan: %v", err)
+	}
 	if _, _, err := svc.CreateTOTP(ctx, userB); err != nil {
 		t.Fatal(err)
 	}
@@ -1480,6 +1488,7 @@ func TestRefreshCreationRequiresBoundIdentityAndDefinerInventory(t *testing.T) {
 		"auth_consume_recovery_code":      "app.user_id + recovery hash; consumes own code",
 		"audit_auth_mutation":             "trigger-only; derives subject from changed row and emits secret-free audit",
 		"tenant_create_api_key":           "session tenant/user + owner/admin membership; allowlisted scopes only",
+		"tenant_authenticate_api_key":     "API key hash possession; requires active creator membership and api_access plan; updates last-used timestamp",
 		"tenant_create_invitation":        "session tenant/user + owner/admin membership; cannot invite owner",
 		"tenant_accept_invitation":        "app.user_id + matching user email + invitation hash; inserts own membership",
 		"tenant_list_members":             "app.user_id membership in app.tenant_id; narrow member metadata",
