@@ -179,7 +179,7 @@ func TestFleetEnrollmentHeartbeatDNSAndCertificateRevocationIntegration(t *testi
 	if err = service.Decommission(ctx, first.EdgeID); err != nil {
 		t.Fatalf("decommission after DNS withdrawal: %v", err)
 	}
-	if err = service.Heartbeat(ctx, first.EdgeID, cert1.Serial, good); !errors.Is(err, fleet.ErrInvalidTransition) {
+	if err = service.Heartbeat(ctx, first.EdgeID, cert1.Serial, good); !errors.Is(err, fleet.ErrEdgeCertificateRejected) {
 		t.Fatalf("decommissioned edge accepted heartbeat: %v", err)
 	}
 	if service.CertificateActive(ctx, first.EdgeID, cert1.Serial) {
