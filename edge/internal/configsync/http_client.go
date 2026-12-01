@@ -124,12 +124,13 @@ func (h *HTTPClient) Register(ctx context.Context, token string, csr []byte) (Re
 		return Registration{}, errors.New("invalid one-time registration credentials")
 	}
 	body, err := json.Marshal(struct {
-		CSR string `json:"csr_pem"`
-	}{string(csr)})
+		Token string `json:"token"`
+		CSR   string `json:"csr"`
+	}{token, string(csr)})
 	if err != nil {
 		return Registration{}, err
 	}
-	resp, err := h.do(ctx, h.bootstrap, http.MethodPost, "/v1/edges/register", body, token)
+	resp, err := h.do(ctx, h.bootstrap, http.MethodPost, "/internal/edges/register", body, "")
 	if err != nil {
 		return Registration{}, err
 	}
@@ -148,9 +149,9 @@ func (h *HTTPClient) RenewCertificate(ctx context.Context, edgeID string, csr []
 		return IssuedCertificate{}, errors.New("invalid certificate renewal request")
 	}
 	body, _ := json.Marshal(struct {
-		CSR string `json:"csr_pem"`
+		CSR string `json:"csr"`
 	}{string(csr)})
-	resp, err := h.do(ctx, h.client, http.MethodPost, "/v1/edges/"+url.PathEscape(edgeID)+"/certificate", body, "")
+	resp, err := h.do(ctx, h.client, http.MethodPost, "/internal/edges/renew", body, "")
 	if err != nil {
 		return IssuedCertificate{}, err
 	}
@@ -206,7 +207,7 @@ func (h *HTTPClient) SendHeartbeat(ctx context.Context, edgeID string, hb Heartb
 	if err != nil {
 		return err
 	}
-	resp, err := h.do(ctx, h.client, http.MethodPost, "/v1/edges/"+url.PathEscape(edgeID)+"/heartbeat", body, "")
+	resp, err := h.do(ctx, h.client, http.MethodPost, "/internal/heartbeat", body, "")
 	if err != nil {
 		return err
 	}

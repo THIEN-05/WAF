@@ -287,7 +287,7 @@ func run() error {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusCreated)
-		_ = json.NewEncoder(w).Encode(registration)
+		_ = json.NewEncoder(w).Encode(edgeRegistrationResponse(registration))
 	})
 	mux.HandleFunc("POST /internal/heartbeat", func(w http.ResponseWriter, r *http.Request) {
 		if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 || len(r.TLS.VerifiedChains) == 0 {
@@ -345,7 +345,7 @@ func run() error {
 		}
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Content-Type", "application/json")
-		if err = json.NewEncoder(w).Encode(registration); err != nil {
+		if err = json.NewEncoder(w).Encode(edgeRegistrationResponse(registration)); err != nil {
 			log.Printf("edge certificate renewal response failed")
 		}
 	})
@@ -629,6 +629,22 @@ func validateWorkerBind(addr string, allowNetwork bool) error {
 		return errors.New("non-loopback WORKER_ADDR requires WORKER_ALLOW_NETWORK=true; TLS is mandatory")
 	}
 	return nil
+}
+
+type edgeRegistrationWire struct {
+	EdgeID         string    `json:"edge_id"`
+	Region         string    `json:"region"`
+	CertificatePEM string    `json:"certificate_pem"`
+	CAPEM          string    `json:"ca_pem"`
+	ExpiresAt      time.Time `json:"expires_at"`
+}
+
+func edgeRegistrationResponse(registration fleet.Registration) edgeRegistrationWire {
+	return edgeRegistrationWire{
+		EdgeID: registration.EdgeID.String(), Region: registration.Region,
+		CertificatePEM: registration.Certificate, CAPEM: registration.CACertificate,
+		ExpiresAt: registration.ExpiresAt,
+	}
 }
 
 func edgeIDFromCertificate(cert *x509.Certificate) (uuid.UUID, bool) {
