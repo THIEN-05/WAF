@@ -14,6 +14,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"math/big"
 	"net"
@@ -26,6 +27,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	platformnats "github.com/example/wafplatform/controlplane/internal/platform/nats"
 	"github.com/example/wafplatform/controlplane/internal/platform/secret"
@@ -33,6 +35,8 @@ import (
 	"github.com/example/wafplatform/controlplane/internal/snapshot"
 	"github.com/example/wafplatform/pkg/wafcore"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func TestSnapshotOutboxNATSSigningAndMTLSEndpointIntegration(t *testing.T) {
@@ -180,6 +184,16 @@ func TestSnapshotOutboxNATSSigningAndMTLSEndpointIntegration(t *testing.T) {
 	for _, raw := range rawSecrets {
 		if bytes.Contains(signed, raw) {
 			t.Fatal("snapshot contains a raw secret value")
+		}
+	}
+	assertSnapshotHasNoRawSecretsInS3(t, ctx, signed, rawSecrets)
+	dbSecrets := append(append([][]byte(nil), rawSecrets...), privateKey)
+	assertNoSecretPlaintextInPostgres(t, ctx, admin, dbSecrets)
+	for _, warning := range fixtureWarnings {
+		for _, raw := range rawSecrets {
+			if strings.Contains(warning, string(raw)) {
+				t.Fatal("snapshot warning contains a raw secret value")
+			}
 		}
 	}
 	if bytes.Contains(signed, privateKey) || !bytes.Contains(signed, []byte(keyID)) {
@@ -364,6 +378,123 @@ func TestSnapshotOutboxNATSSigningAndMTLSEndpointIntegration(t *testing.T) {
 		t.Fatal("mTLS endpoint accepted an expired client certificate")
 	}
 	t.Logf("snapshot build-to-edge-apply elapsed=%s (PostgreSQL/NATS real services, local in-process HTTP listener)", time.Since(started))
+}
+
+func assertSnapshotHasNoRawSecretsInS3(t *testing.T, ctx context.Context, signed []byte, secrets [][]byte) {
+	t.Helper()
+	endpoint := strings.TrimSpace(os.Getenv("SNAPSHOT_S3_ENDPOINT"))
+	if endpoint == "" {
+		return
+	}
+	region := strings.TrimSpace(os.Getenv("SNAPSHOT_S3_REGION"))
+	if region == "" {
+		region = "us-east-1"
+	}
+	bucket := strings.TrimSpace(os.Getenv("SNAPSHOT_S3_BUCKET"))
+	if bucket == "" {
+		bucket = "waf-dev"
+	}
+	accessKey := strings.TrimSpace(os.Getenv("SNAPSHOT_S3_ACCESS_KEY"))
+	if accessKey == "" {
+		accessKey = strings.TrimSpace(os.Getenv("S3_ACCESS_KEY"))
+	}
+	secretKey := strings.TrimSpace(os.Getenv("SNAPSHOT_S3_SECRET_KEY"))
+	if secretKey == "" {
+		secretKey = strings.TrimSpace(os.Getenv("S3_SECRET_KEY"))
+	}
+	store, err := snapshot.NewS3Objects(ctx, endpoint,
+		region, bucket, accessKey, secretKey,
+		strings.HasPrefix(endpoint, "http://"),
+	)
+	if err != nil {
+		t.Fatalf("create S3-compatible store for snapshot secret scan: %v", err)
+	}
+	key := "integration/secret-scan-" + uuid.NewString() + ".json"
+	t.Cleanup(func() { _ = store.Delete(context.Background(), key) })
+	if err = store.Put(ctx, key, signed); err != nil {
+		t.Fatalf("upload signed snapshot for S3 secret scan: %v", err)
+	}
+	stored, err := store.Get(ctx, key)
+	if err != nil {
+		t.Fatalf("read signed snapshot from S3 for secret scan: %v", err)
+	}
+	if !bytes.Equal(stored, signed) {
+		t.Fatal("S3-compatible snapshot object differs from signed snapshot bytes")
+	}
+	for _, raw := range secrets {
+		if bytes.Contains(stored, raw) {
+			t.Fatal("S3-compatible snapshot object contains a raw secret value")
+		}
+	}
+}
+
+func assertNoSecretPlaintextInPostgres(t *testing.T, ctx context.Context, admin *pgxpool.Pool, secrets [][]byte) {
+	t.Helper()
+	rows, err := admin.Query(ctx, `SELECT tablename FROM pg_catalog.pg_tables WHERE schemaname='public' ORDER BY tablename`)
+	if err != nil {
+		t.Fatalf("list Postgres tables for secret scan: %v", err)
+	}
+	var tables []string
+	for rows.Next() {
+		var table string
+		if err = rows.Scan(&table); err != nil {
+			rows.Close()
+			t.Fatal(err)
+		}
+		tables = append(tables, table)
+	}
+	if err = rows.Err(); err != nil {
+		rows.Close()
+		t.Fatal(err)
+	}
+	rows.Close()
+	for _, table := range tables {
+		columnRows, columnErr := admin.Query(ctx, `SELECT column_name,data_type FROM information_schema.columns WHERE table_schema='public' AND table_name=$1 ORDER BY ordinal_position`, table)
+		if columnErr != nil {
+			t.Fatalf("list columns for secret scan table %s: %v", table, columnErr)
+		}
+		var values, binaryValues []string
+		for columnRows.Next() {
+			var column, dataType string
+			if columnErr = columnRows.Scan(&column, &dataType); columnErr != nil {
+				columnRows.Close()
+				t.Fatal(columnErr)
+			}
+			identifier := pgx.Identifier{column}.Sanitize()
+			if dataType == "bytea" {
+				values = append(values, "encode("+identifier+",'escape')")
+				binaryValues = append(binaryValues, identifier)
+			} else {
+				values = append(values, identifier+"::text")
+			}
+		}
+		if columnErr = columnRows.Err(); columnErr != nil {
+			columnRows.Close()
+			t.Fatal(columnErr)
+		}
+		columnRows.Close()
+		for _, secretValue := range secrets {
+			var found bool
+			if utf8.Valid(secretValue) && len(values) != 0 {
+				query := fmt.Sprintf(`SELECT EXISTS(SELECT 1 FROM %s WHERE concat_ws(chr(10),%s) LIKE $1)`, pgx.Identifier{"public", table}.Sanitize(), strings.Join(values, ","))
+				if err = admin.QueryRow(ctx, query, "%"+string(secretValue)+"%").Scan(&found); err != nil {
+					t.Fatalf("scan Postgres table %s for text secret plaintext: %v", table, err)
+				}
+			} else if !utf8.Valid(secretValue) && len(binaryValues) != 0 {
+				checks := make([]string, 0, len(binaryValues))
+				for _, column := range binaryValues {
+					checks = append(checks, "position($1::bytea in "+column+")>0")
+				}
+				query := fmt.Sprintf(`SELECT EXISTS(SELECT 1 FROM %s WHERE %s)`, pgx.Identifier{"public", table}.Sanitize(), strings.Join(checks, " OR "))
+				if err = admin.QueryRow(ctx, query, secretValue).Scan(&found); err != nil {
+					t.Fatalf("scan Postgres table %s for binary secret plaintext: %v", table, err)
+				}
+			}
+			if found {
+				t.Fatalf("raw secret value found in Postgres table %s", table)
+			}
+		}
+	}
 }
 
 func TestSnapshotWarnSiteIsolatedAndPersistedIntegration(t *testing.T) {

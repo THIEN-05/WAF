@@ -40,7 +40,15 @@ type Notifier interface {
 	Subscribe(context.Context, string) (<-chan struct{}, error)
 }
 type EmergencyNotifier interface {
-	SubscribeEmergency(context.Context, string, string) (<-chan []byte, error)
+	SubscribeEmergency(context.Context, string, string) (<-chan EmergencyDelivery, error)
+}
+
+// EmergencyDelivery is acknowledged only after the signed action is applied.
+// Failed actions are negatively acknowledged so JetStream can retry them.
+type EmergencyDelivery struct {
+	Data []byte
+	Ack  func() error
+	Nak  func() error
 }
 
 type SnapshotInstaller interface{ Apply(*wafcore.Snapshot) error }
@@ -692,7 +700,7 @@ func (a *Agent) Run(ctx context.Context) error {
 		if err != nil {
 			a.recordSnapshotError(fmt.Errorf("NATS emergency subscription: %w", err))
 		} else {
-			go a.cfg.CommandVerifier.Consume(ctx, commands, a.cfg.EmergencyHandler, a.cfg.OnSnapshotError)
+			go a.cfg.CommandVerifier.ConsumeDeliveries(ctx, commands, a.cfg.EmergencyHandler, a.cfg.OnSnapshotError)
 		}
 	}
 	poll := time.NewTicker(a.cfg.PollInterval)
@@ -896,6 +904,20 @@ func (v *CommandVerifier) SetAudience(region, edgeID string) error {
 	return nil
 }
 func (v *CommandVerifier) Verify(c EmergencyCommand) error {
+	if err := v.validate(c); err != nil {
+		return err
+	}
+	used, err := v.nonces.Use(c.Nonce, c.ExpiresAt, v.now())
+	if err != nil {
+		return fmt.Errorf("emergency replay store: %w", err)
+	}
+	if used {
+		return errors.New("emergency command replay rejected")
+	}
+	return nil
+}
+
+func (v *CommandVerifier) validate(c EmergencyCommand) error {
 	key, ok := v.keys[c.KeyID]
 	if !ok || len(key) != ed25519.PublicKeySize {
 		return errors.New("unknown emergency command key")
@@ -925,13 +947,6 @@ func (v *CommandVerifier) Verify(c EmergencyCommand) error {
 	now := v.now()
 	if c.Nonce == "" || !c.ExpiresAt.After(now) || c.ExpiresAt.Sub(now) > 5*time.Minute {
 		return errors.New("emergency command nonce/expiry rejected")
-	}
-	used, err := v.nonces.Use(c.Nonce, c.ExpiresAt, now)
-	if err != nil {
-		return fmt.Errorf("emergency replay store: %w", err)
-	}
-	if used {
-		return errors.New("emergency command replay rejected")
 	}
 	return nil
 }
@@ -1021,6 +1036,73 @@ func (v *CommandVerifier) Consume(ctx context.Context, commands <-chan []byte, h
 			}
 			if err == nil {
 				err = handler.ApplyEmergency(command)
+			}
+			if err != nil && onError != nil {
+				onError(err)
+			}
+		}
+	}
+}
+
+func (v *CommandVerifier) ConsumeDeliveries(ctx context.Context, deliveries <-chan EmergencyDelivery, handler EmergencyHandler, onError func(error)) {
+	if handler == nil {
+		return
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case delivery, ok := <-deliveries:
+			if !ok {
+				return
+			}
+			var command EmergencyCommand
+			var err error
+			retry := false
+			if len(delivery.Data) <= 64<<10 {
+				err = decodeEmergencyCommand(delivery.Data, &command)
+				if err == nil {
+					err = v.validate(command)
+				}
+				if err == nil {
+					var used bool
+					used, err = v.nonces.Exists(command.Nonce, v.now())
+					if err != nil {
+						err = fmt.Errorf("%w: %v", ErrReplayStoreUnavailable, err)
+						retry = true
+					} else if used {
+						err = errors.New("emergency command replay rejected")
+					}
+				}
+			} else {
+				err = errors.New("emergency command exceeds 64 KiB")
+			}
+			if err == nil {
+				err = handler.ApplyEmergency(command)
+				if err != nil {
+					retry = true
+				} else {
+					var used bool
+					used, err = v.nonces.Use(command.Nonce, command.ExpiresAt, v.now())
+					if err != nil {
+						err = fmt.Errorf("%w: %v", ErrReplayStoreUnavailable, err)
+						retry = true
+					} else if used {
+						err = errors.New("emergency command replay rejected")
+					}
+				}
+			}
+			if retry {
+				if delivery.Nak != nil {
+					if nakErr := delivery.Nak(); nakErr != nil {
+						err = errors.Join(err, fmt.Errorf("negative acknowledge emergency command: %w", nakErr))
+					}
+				}
+			} else if delivery.Ack != nil {
+				// Invalid, expired, replayed, and applied messages are terminal.
+				if ackErr := delivery.Ack(); ackErr != nil && onError != nil {
+					onError(fmt.Errorf("acknowledge emergency command: %w", ackErr))
+				}
 			}
 			if err != nil && onError != nil {
 				onError(err)

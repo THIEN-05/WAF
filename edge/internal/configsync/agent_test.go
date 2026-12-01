@@ -12,6 +12,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"math/big"
 	"net"
@@ -20,6 +21,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -449,6 +451,50 @@ func TestEmergencyDispatcherAppliesValidatedPayloads(t *testing.T) {
 		t.Fatal("invalid IP ban target accepted")
 	}
 }
+
+type retryEmergencyHandler struct{ calls int }
+
+func (h *retryEmergencyHandler) ApplyEmergency(EmergencyCommand) error {
+	h.calls++
+	if h.calls == 1 {
+		return errors.New("transient action failure")
+	}
+	return nil
+}
+
+func TestJetStreamDeliveryNaksFailedActionAndAcksSuccessfulRetry(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	verifier := NewCommandVerifier(map[string]ed25519.PublicKey{"cmd-v1": pub}, 8, func() time.Time { return now })
+	if err = verifier.SetAudience("region-a", "edge-a"); err != nil {
+		t.Fatal(err)
+	}
+	command := EmergencyCommand{KeyID: "cmd-v1", Region: "region-a", EdgeID: "edge-a", Nonce: "retry-nonce", ExpiresAt: now.Add(time.Minute), Action: "drain"}
+	canonical, err := EmergencyCommandSigningBytes(command)
+	if err != nil {
+		t.Fatal(err)
+	}
+	command.Signature = hex.EncodeToString(ed25519.Sign(priv, canonical))
+	raw, err := json.Marshal(command)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := &retryEmergencyHandler{}
+	var errorsSeen atomic.Int32
+	deliveries := make(chan EmergencyDelivery, 2)
+	var firstAck, firstNak, secondAck atomic.Bool
+	deliveries <- EmergencyDelivery{Data: raw, Ack: func() error { firstAck.Store(true); return nil }, Nak: func() error { firstNak.Store(true); return nil }}
+	deliveries <- EmergencyDelivery{Data: raw, Ack: func() error { secondAck.Store(true); return nil }, Nak: func() error { return nil }}
+	close(deliveries)
+	verifier.ConsumeDeliveries(context.Background(), deliveries, handler, func(error) { errorsSeen.Add(1) })
+	if handler.calls != 2 || !firstNak.Load() || firstAck.Load() || !secondAck.Load() || errorsSeen.Load() != 1 {
+		t.Fatalf("deliveries calls=%d first_ack=%v first_nak=%v second_ack=%v errors=%d", handler.calls, firstAck.Load(), firstNak.Load(), secondAck.Load(), errorsSeen.Load())
+	}
+}
+
 func TestChallengeTokenStoreUpdatesAndDeletes(t *testing.T) {
 	store, err := NewChallengeTokens(map[string]string{"known": "response"})
 	if err != nil {

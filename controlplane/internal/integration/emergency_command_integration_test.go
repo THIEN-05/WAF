@@ -14,7 +14,9 @@ import (
 	"github.com/example/wafplatform/controlplane/internal/platform/nats"
 	"github.com/example/wafplatform/controlplane/internal/platform/secret"
 	"github.com/example/wafplatform/controlplane/internal/snapshot"
+	"github.com/example/wafplatform/pkg/natscontract"
 	"github.com/google/uuid"
+	natsgo "github.com/nats-io/nats.go"
 )
 
 func TestSignedEmergencyCommandPersistsAndPublishesToEdgeSubjectIntegration(t *testing.T) {
@@ -54,6 +56,30 @@ func TestSignedEmergencyCommandPersistsAndPublishesToEdgeSubjectIntegration(t *t
 		t.Fatalf("connect NATS: %v", err)
 	}
 	t.Cleanup(nc.Close)
+	if err = nc.ProvisionEmergencyStream(); err != nil {
+		t.Fatalf("provision emergency JetStream stream: %v", err)
+	}
+	if err = nc.ProvisionEmergencyConsumer(region, edgeID.String()); err != nil {
+		t.Fatalf("provision edge-scoped durable consumer: %v", err)
+	}
+	if err = nc.ProvisionEmergencyConsumer(region, edgeID.String()); err != nil {
+		t.Fatalf("idempotently verify edge consumer: %v", err)
+	}
+	adminNATS, err := natsgo.Connect(natsURL)
+	if err != nil {
+		t.Fatalf("connect NATS for test cleanup: %v", err)
+	}
+	jetstream, err := adminNATS.JetStream()
+	if err != nil {
+		adminNATS.Close()
+		t.Fatal(err)
+	}
+	durable, err := natscontract.EmergencyDurableName(region, edgeID.String())
+	if err != nil {
+		adminNATS.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = jetstream.DeleteConsumer("WAF_EMERGENCY", durable); adminNATS.Close() })
 	received := make(chan []byte, 1)
 	subject := "edge.emergency." + region + "." + edgeID.String()
 	unsubscribe, err := nc.Subscribe(subject, func(data []byte) {

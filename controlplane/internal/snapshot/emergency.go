@@ -27,7 +27,7 @@ type EmergencyCommand struct {
 }
 
 type EmergencyPublisher interface {
-	Publish(string, []byte) error
+	PublishEmergency(subject, messageID string, data []byte) error
 	Flush() error
 }
 
@@ -165,7 +165,11 @@ WHERE c.published_at IS NULL AND c.expires_at>now() ORDER BY c.created_at,c.id L
 		if !validEmergencyAudience(item.region, item.edgeID) {
 			return 0, errors.New("invalid emergency command subject")
 		}
-		if err = publisher.Publish("edge.emergency."+item.region+"."+item.edgeID, []byte(item.command)); err != nil {
+		var command EmergencyCommand
+		if err = json.Unmarshal([]byte(item.command), &command); err != nil || command.Nonce == "" {
+			return 0, errors.New("stored emergency command is invalid")
+		}
+		if err = publisher.PublishEmergency("edge.emergency."+item.region+"."+item.edgeID, command.Nonce, []byte(item.command)); err != nil {
 			return 0, err
 		}
 		if err = publisher.Flush(); err != nil {

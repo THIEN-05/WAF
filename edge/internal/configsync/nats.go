@@ -6,10 +6,14 @@ import (
 	"strings"
 	"time"
 
+	"github.com/example/wafplatform/pkg/natscontract"
 	"github.com/nats-io/nats.go"
 )
 
-type NATSNotifier struct{ conn *nats.Conn }
+type NATSNotifier struct {
+	conn *nats.Conn
+	js   nats.JetStreamContext
+}
 
 func NewNATSNotifier(url string) (*NATSNotifier, error) {
 	if strings.TrimSpace(url) == "" {
@@ -19,7 +23,12 @@ func NewNATSNotifier(url string) (*NATSNotifier, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &NATSNotifier{conn: conn}, nil
+	js, err := conn.JetStream()
+	if err != nil {
+		conn.Close()
+		return nil, err
+	}
+	return &NATSNotifier{conn: conn, js: js}, nil
 }
 
 func (n *NATSNotifier) Subscribe(ctx context.Context, subject string) (<-chan struct{}, error) {
@@ -47,35 +56,51 @@ func (n *NATSNotifier) Subscribe(ctx context.Context, subject string) (<-chan st
 	return updates, nil
 }
 
-func (n *NATSNotifier) SubscribeEmergency(ctx context.Context, region, edgeID string) (<-chan []byte, error) {
-	if n == nil || n.conn == nil || !validEmergencySubjectPart(region) || !validEmergencySubjectPart(edgeID) {
+func (n *NATSNotifier) SubscribeEmergency(ctx context.Context, region, edgeID string) (<-chan EmergencyDelivery, error) {
+	if n == nil || n.conn == nil || n.js == nil {
 		return nil, errors.New("NATS notifier and valid emergency audience are required")
 	}
-	commands := make(chan []byte, 32)
-	subject := "edge.emergency." + region + "." + edgeID
-	subscription, err := n.conn.Subscribe(subject, func(message *nats.Msg) {
-		copy := append([]byte(nil), message.Data...)
-		select {
-		case commands <- copy:
-		case <-ctx.Done():
-		}
-	})
+	subject, err := natscontract.EmergencySubject(region, edgeID)
 	if err != nil {
 		return nil, err
 	}
-	if err = n.conn.Flush(); err != nil {
-		_ = subscription.Unsubscribe()
+	durable, err := natscontract.EmergencyDurableName(region, edgeID)
+	if err != nil {
 		return nil, err
 	}
+	subscription, err := n.js.PullSubscribe(subject, durable, nats.Bind("WAF_EMERGENCY", durable))
+	if err != nil {
+		return nil, err
+	}
+	commands := make(chan EmergencyDelivery, 32)
 	go func() {
-		<-ctx.Done()
-		_ = subscription.Unsubscribe()
+		defer close(commands)
+		defer func() { _ = subscription.Unsubscribe() }()
+		for ctx.Err() == nil {
+			messages, fetchErr := subscription.Fetch(1, nats.MaxWait(time.Second))
+			if fetchErr != nil {
+				if errors.Is(fetchErr, nats.ErrTimeout) || errors.Is(fetchErr, context.DeadlineExceeded) {
+					continue
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(time.Second):
+					continue
+				}
+			}
+			for _, message := range messages {
+				delivery := EmergencyDelivery{Data: append([]byte(nil), message.Data...), Ack: func() error { return message.Ack() }, Nak: func() error { return message.NakWithDelay(time.Second) }}
+				select {
+				case commands <- delivery:
+				case <-ctx.Done():
+					_ = message.NakWithDelay(time.Second)
+					return
+				}
+			}
+		}
 	}()
 	return commands, nil
-}
-
-func validEmergencySubjectPart(value string) bool {
-	return value != "" && len(value) <= 64 && !strings.ContainsAny(value, ".*/\\\r\n")
 }
 
 func (n *NATSNotifier) Close() {

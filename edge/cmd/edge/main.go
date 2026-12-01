@@ -10,6 +10,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -203,7 +204,14 @@ func run() error {
 		if clientErr != nil {
 			return clientErr
 		}
-		if notifierURL := strings.TrimSpace(os.Getenv("EDGE_NATS_URL")); notifierURL != "" {
+		notifierURL := strings.TrimSpace(os.Getenv("EDGE_NATS_URL"))
+		if strings.EqualFold(os.Getenv("EDGE_ENV"), "production") && notifierURL == "" {
+			return errors.New("production edge requires EDGE_NATS_URL with an edge-scoped NATS credential")
+		}
+		if strings.EqualFold(os.Getenv("EDGE_ENV"), "production") && !natsURLHasCredentials(notifierURL) {
+			return errors.New("production edge requires an authenticated edge-scoped EDGE_NATS_URL")
+		}
+		if notifierURL != "" {
 			notifier, notifierErr := configsync.NewNATSNotifier(notifierURL)
 			if notifierErr != nil {
 				return fmt.Errorf("connect edge config NATS: %w", notifierErr)
@@ -347,6 +355,15 @@ func run() error {
 		}, core, drainSignal)
 	}
 	return serveHTTP(core, metrics, server.Env("EDGE_ADDR", ":8080"), drainSignal)
+}
+
+func natsURLHasCredentials(raw string) bool {
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.User == nil {
+		return false
+	}
+	password, ok := parsed.User.Password()
+	return parsed.User.Username() != "" && ok && password != ""
 }
 
 // loadChallengeKeyring reads externally provisioned secrets; key bytes never enter snapshots or logs.

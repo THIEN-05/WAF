@@ -9,10 +9,13 @@ import (
 	"time"
 )
 
+var ErrReplayStoreUnavailable = errors.New("emergency replay store unavailable")
+
 // NonceStore atomically records a nonce until its command expires. Implementors
 // must reject duplicate nonces across verifier instances sharing the store.
 type NonceStore interface {
 	Use(nonce string, expiresAt, now time.Time) (alreadyUsed bool, err error)
+	Exists(nonce string, now time.Time) (exists bool, err error)
 }
 
 type MemoryNonceStore struct {
@@ -44,6 +47,18 @@ func (s *MemoryNonceStore) Use(nonce string, expiresAt, now time.Time) (bool, er
 	}
 	s.seen[nonce] = expiresAt
 	return false, nil
+}
+
+func (s *MemoryNonceStore) Exists(nonce string, now time.Time) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for value, expiry := range s.seen {
+		if !expiry.After(now) {
+			delete(s.seen, value)
+		}
+	}
+	expiry, ok := s.seen[nonce]
+	return ok && expiry.After(now), nil
 }
 
 // FileNonceStore is a small single-process durable replay store. Its file must
@@ -118,4 +133,19 @@ func (s *FileNonceStore) Use(nonce string, expiresAt, now time.Time) (bool, erro
 		return false, err
 	}
 	return false, nil
+}
+
+func (s *FileNonceStore) Exists(nonce string, now time.Time) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	seen := map[string]time.Time{}
+	if raw, err := os.ReadFile(s.path); err == nil {
+		if err = json.Unmarshal(raw, &seen); err != nil {
+			return false, errors.New("nonce store is corrupt")
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
+	expiry, ok := seen[nonce]
+	return ok && expiry.After(now), nil
 }

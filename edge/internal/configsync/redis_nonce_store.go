@@ -47,3 +47,18 @@ func (s *RedisNonceStore) Use(nonce string, expiresAt, now time.Time) (bool, err
 	}
 	return !claimed, nil
 }
+
+func (s *RedisNonceStore) Exists(nonce string, _ time.Time) (bool, error) {
+	if s == nil || s.client == nil || nonce == "" || len(nonce) > 128 {
+		return false, errors.New("invalid emergency replay nonce")
+	}
+	keyDigest := sha256.Sum256([]byte(nonce))
+	key := s.prefix + ":" + hex.EncodeToString(keyDigest[:])
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	exists, err := s.client.Exists(ctx, key).Result()
+	if err != nil {
+		return false, errors.New("shared emergency replay store unavailable")
+	}
+	return exists != 0, nil
+}

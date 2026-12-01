@@ -53,7 +53,11 @@ func run() error {
 		return err
 	}
 	defer pool.Close()
-	nc, err := platformnats.Connect(env("NATS_URL", "nats://127.0.0.1:4222"))
+	natsURL := env("NATS_URL", "nats://127.0.0.1:4222")
+	if strings.EqualFold(os.Getenv("APP_ENV"), "production") && !natsURLHasCredentials(natsURL) {
+		return errors.New("production worker requires an authenticated NATS_URL with a dedicated worker user")
+	}
+	nc, err := platformnats.Connect(natsURL)
 	if err != nil {
 		return fmt.Errorf("connect NATS: %w", err)
 	}
@@ -384,6 +388,15 @@ func run() error {
 		return ctx.Err()
 	}
 	return err
+}
+
+func natsURLHasCredentials(raw string) bool {
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.User == nil {
+		return false
+	}
+	password, ok := parsed.User.Password()
+	return parsed.User.Username() != "" && ok && password != ""
 }
 
 func workerSecretStore(ctx context.Context) (secret.Store, error) {
