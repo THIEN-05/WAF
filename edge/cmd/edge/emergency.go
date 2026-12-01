@@ -23,10 +23,11 @@ func (a *edgeEmergencyActions) BanIP(ip net.IP, ttl time.Duration) error {
 	}
 	return a.core.EmergencyBanIP(ip, ttl)
 }
-func (a *edgeEmergencyActions) PurgeCache(string) error {
-	// This edge build has no response-cache implementation to purge. Fail closed
-	// so CP does not record a successful purge that did not occur.
-	return errors.New("response cache is not enabled on this edge")
+func (a *edgeEmergencyActions) PurgeCache(target string) error {
+	if a == nil || a.core == nil {
+		return errors.New("edge request runtime unavailable")
+	}
+	return a.core.PurgeCacheTarget(target)
 }
 func (a *edgeEmergencyActions) SetUnderAttack(enabled bool) error {
 	if a == nil || a.core == nil {

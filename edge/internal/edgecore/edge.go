@@ -21,6 +21,7 @@ import (
 
 	"github.com/example/wafplatform/edge/internal/access"
 	"github.com/example/wafplatform/edge/internal/bot"
+	"github.com/example/wafplatform/edge/internal/cache"
 	"github.com/example/wafplatform/edge/internal/pipeline"
 	"github.com/example/wafplatform/edge/internal/proxy"
 	"github.com/example/wafplatform/edge/internal/ratelimit"
@@ -42,6 +43,7 @@ type Edge struct {
 	runtime         atomic.Pointer[runtimeConfig]
 	metrics         pipeline.Metrics
 	promMetrics     *telemetry.PrometheusMetrics
+	responseCache   *cache.Store
 	auditMetrics    *pipeline.Histogram
 	logShipper      *telemetry.Shipper
 	pipeline        atomic.Pointer[pipeline.Pipeline]
@@ -135,7 +137,7 @@ func New(s *wafcore.Snapshot, via string) *Edge {
 	audit := pipeline.NewHistogram()
 	prom := telemetry.NewPrometheusMetrics()
 	healthCtx, healthCancel := context.WithCancel(context.Background())
-	e := &Edge{via: via, metrics: composedMetrics{primary: prom, audit: audit}, promMetrics: prom, auditMetrics: audit, poolFactory: proxy.NewOriginPool, pools: map[string]*proxy.OriginPool{}, healthCtx: healthCtx, healthCancel: healthCancel}
+	e := &Edge{via: via, metrics: composedMetrics{primary: prom, audit: audit}, promMetrics: prom, responseCache: cache.New(512 << 20), poolFactory: proxy.NewOriginPool, pools: map[string]*proxy.OriginPool{}, healthCtx: healthCtx, healthCancel: healthCancel}
 	e.botManager.Store(bot.NewChallengeManager(bot.StaticKeyRing{}))
 	e.banTable = access.NewBanTable(100_000, time.Now)
 	e.rateLimiter = ratelimit.NewLimiter(ratelimit.Config{})
@@ -641,12 +643,63 @@ func (e *Edge) proxySite(w http.ResponseWriter, c *reqctx.RequestCtx) {
 		response.Block(w, c, http.StatusBadGateway, err.Error())
 		return
 	}
-	if tracked, ok := w.(*trackingWriter); ok {
-		tracked.originAttempted = true
-		upstreamStart := time.Now()
-		defer func() { tracked.upstream = time.Since(upstreamStart) }()
+	serveOrigin := func(dst http.ResponseWriter) {
+		if tracked, ok := w.(*trackingWriter); ok {
+			tracked.originAttempted = true
+			upstreamStart := time.Now()
+			defer func() { tracked.upstream = time.Since(upstreamStart) }()
+		}
+		pool.Serve(dst, c)
 	}
-	pool.Serve(w, c)
+	if c.Site.Cache.Enabled {
+		e.responseCache.Serve(w, c.Request, c.Site.ID, c.Site.Plan, serveOrigin)
+		if tracked, ok := w.(*trackingWriter); ok && tracked.Header().Get("X-Cache") == "HIT" {
+			decision := c.Decision()
+			decision.Tags = append(decision.Tags, "cache_hit")
+			c.SetDecision(decision)
+		}
+		return
+	}
+	serveOrigin(w)
+}
+
+// PurgeCache applies an emergency cache purge only to the addressed site.
+// Targets accept a URL, a path prefix prefixed with "prefix:", or a tag
+// prefixed with "tag:".
+func (e *Edge) PurgeCache(siteID, target string) error {
+	state := e.runtime.Load()
+	if state == nil || state.snapshot == nil {
+		return errors.New("edge snapshot unavailable")
+	}
+	var site *wafcore.Site
+	for i := range state.snapshot.Sites {
+		if state.snapshot.Sites[i].ID == siteID {
+			site = &state.snapshot.Sites[i]
+			break
+		}
+	}
+	if site == nil || !site.Cache.Enabled {
+		return errors.New("response cache is not enabled for target site")
+	}
+	switch {
+	case strings.HasPrefix(target, "tag:"):
+		e.responseCache.PurgeTag(siteID, strings.TrimPrefix(target, "tag:"))
+	case strings.HasPrefix(target, "prefix:"):
+		e.responseCache.PurgePrefix(siteID, strings.TrimPrefix(target, "prefix:"))
+	case strings.HasPrefix(target, "url:"):
+		e.responseCache.PurgeURL(siteID, strings.TrimPrefix(target, "url:"))
+	default:
+		e.responseCache.PurgeURL(siteID, target)
+	}
+	return nil
+}
+
+func (e *Edge) PurgeCacheTarget(target string) error {
+	parts := strings.SplitN(target, "|", 2)
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return errors.New("cache purge target must be site-id|url:/path, prefix:/path, or tag:name")
+	}
+	return e.PurgeCache(parts[0], parts[1])
 }
 
 func (e *Edge) recordRequest(c *reqctx.RequestCtx, tw *trackingWriter, started time.Time) {

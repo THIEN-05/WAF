@@ -83,6 +83,45 @@ func TestEmergencyHeartbeatWindowUsesObservedRequests(t *testing.T) {
 	}
 }
 
+func TestEmergencyCachePurgeIsSiteScopedAndEffective(t *testing.T) {
+	snap := siteSnapshot("active", "closed", "http://127.0.0.1:8080", 1)
+	snap.Sites[0].Cache.Enabled = true
+	e := New(snap, "edge-cache-purge")
+	defer e.Close()
+	var calls int
+	serve := func(site, plan string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodGet, "http://site.test/resource", nil)
+		w := httptest.NewRecorder()
+		e.responseCache.Serve(w, r, site, plan, func(out http.ResponseWriter) {
+			calls++
+			out.Header().Set("Cache-Control", "max-age=60")
+			_, _ = out.Write([]byte("cached"))
+		})
+		return w
+	}
+	if got := serve("site", "pro").Header().Get("X-Cache"); got != "MISS" {
+		t.Fatalf("initial cache status=%q", got)
+	}
+	if got := serve("site", "pro").Header().Get("X-Cache"); got != "HIT" {
+		t.Fatalf("cached status=%q", got)
+	}
+	if err := e.PurgeCache("site", "url:/resource"); err != nil {
+		t.Fatal(err)
+	}
+	if got := serve("site", "pro").Header().Get("X-Cache"); got != "MISS" {
+		t.Fatalf("purged site cache status=%q, want MISS", got)
+	}
+	if calls != 2 {
+		t.Fatalf("origin calls=%d, want 2", calls)
+	}
+	if err := e.PurgeCacheTarget("site|tag:secret"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.PurgeCacheTarget("/resource"); err == nil {
+		t.Fatal("unscoped purge target was accepted")
+	}
+}
+
 func TestCanaryHeartbeatMetricsComeFromProcessedEdgeTraffic(t *testing.T) {
 	e := New(siteSnapshot("active", "closed", "http://203.0.113.77:80", 1), "canary-traffic")
 	defer e.Close()
